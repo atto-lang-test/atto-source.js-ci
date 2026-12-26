@@ -84,6 +84,16 @@ export function compileLiveSelectUnit(source) {
     const no=integer(); need(';'); need('}');
     return '('+guard+'?'+yes+':'+no+')';
   }
+  function compileProjection(hir,mir,mode,bindings) {
+      if (hir.shape==='product') bindings.forEach((local,j)=>{
+        const input=hir.inputs[j];
+        const raw=mode ? '_r.values['+input.ordinal+'].value' : '_r.value';
+        slots.set(local,{type:input.payload,id:mir.decode[j]==='bool01'?'_bool('+raw+')':raw});
+      });
+      const project='(_r)=>'+projection();
+      for (const local of bindings) slots.delete(local);
+      return project;
+  }
   // Arm words are contextual. The existing lexer emits two > tokens
   // for receive. Each logical arm owns one projection and one FAIR slot.
   function scalarArms() {
@@ -121,13 +131,7 @@ export function compileLiveSelectUnit(source) {
       const hir=receiveHIR(introducer,mode,quorum,channels);
       const mir=lowerReceive(hir);
       site.push({hir,mir});
-      if (hir.shape==='product') bindings.forEach((local,j)=>{
-        const input=hir.inputs[j];
-        const raw=mode ? '_r.values['+input.ordinal+'].value' : '_r.value';
-        slots.set(local,{type:input.payload,id:mir.decode[j]==='bool01'?'_bool('+raw+')':raw});
-      });
-      projections.push('(_r)=>'+projection());
-      for (const local of bindings) slots.delete(local);
+      projections.push(compileProjection(hir,mir,mode,bindings));
       need(';');
       const sources=mir.sources.map(slot=>'_s'+slot);
       arms.push(mir.mode==='single' ? sources[0] :
@@ -146,7 +150,7 @@ export function compileLiveSelectUnit(source) {
     const live = eat('live');
     need('from');
     const plan = ref('SelectPlan');
-    if (!live && !plan.widths.size) fail('empty snapshot plan');
+    if (!live && plan.widths.size===plan.paused.size) fail('empty snapshot plan');
     return '_start('+plan.id+','+live+')';
   }
   function join(expected) {
@@ -218,7 +222,7 @@ export function compileLiveSelectUnit(source) {
     // Straight-line profile: membership and widths are exactly known
     // here. Charge physical endpoints, even for a single logical arm.
     const widths = type==='SelectPlan' ? new Map() : null;
-    slots.set(key,{id,slot:slots.size,type,payload,result,used:false,widths});
+    slots.set(key,{id,slot:slots.size,type,payload,result,used:false,widths,paused:widths && new Set()});
     return 'const '+id+'='+code;
   }
   function statement() {
@@ -230,28 +234,57 @@ export function compileLiveSelectUnit(source) {
       const encoded=ch.payload==='bool'?'('+boolean()+'?1n:0n)':integer();
       return 'if (!'+ch.id+'.tryWrite('+encoded+')) throw Error("E_LIVE_WRITE_WOULD_BLOCK")';
     }
-    const {id:p,widths} = ref('SelectPlan');
+    const {id:p,widths,paused} = ref('SelectPlan');
     need('.');
-    const method = ['put','remove','put_after','add_all','add_any','add_quorum'].find(eat);
+    const method = ['enable','disable','clear','put','remove','put_after','add_all','add_any','add_quorum'].find(eat);
     if (!method) fail('unsupported plan method');
     need('(');
+    if (method==='clear') {
+      need(')'); widths.clear(); paused.clear();
+      return p+'.plan.clear()';
+    }
     const key = literal(0n,9007199254740991n);
+    if (method==='disable' || method==='enable') {
+      need(')');
+      if (widths.has(key)) {
+        if (method==='disable') paused.add(key);
+        else paused.delete(key);
+      }
+      return p+'.plan.'+method+'('+key+')';
+    }
+    paused.delete(key);
     let code, width=1;
     if (method === 'remove') code = '_remove('+p+','+key+')';
     else if (method.startsWith('add_')) {
       const mode=method.slice(4), channels=[];
       let count;
       if (mode==='quorum') { need(','); count=Number(literal(1n,64n)); }
+      const bindings=[];
       do {
         need(',');
-        const id=planInput();
-        if (channels.includes(id)) fail('duplicate endpoint');
-        channels.push(id);
+        const ch=ref('Channel');
+        if (channels.includes(ch)) fail('duplicate endpoint');
+        channels.push(ch);
+        if (eat('>')) {
+          need('>'); need('val');
+          const local=name();
+          if (slots.has(local) || bindings.includes(local)) fail('duplicate arm binding');
+          bindings.push(local);
+        }
       } while (peek().value===',');
       if (channels.length<2 || channels.length>64 || count>channels.length)
         fail('invalid combination size');
       width=channels.length;
-      code='_group('+p+','+key+',"'+mode+'",'+count+',['+channels.join(',')+'])';
+      const hir=receiveHIR(method,mode,count,channels), mir=lowerReceive(hir);
+      sites.push([{hir,mir}]);
+      let project='undefined';
+      if (bindings.length) {
+        if (bindings.length!==width) fail('bind every projected input');
+        need('->');
+        project=compileProjection(hir,mir,mode,bindings);
+      } else if (channels.some(c=>c.payload!=='int')) fail('SelectPlan<int> requires Channel<int>');
+      const ids=mir.sources.map(slot=>'_s'+slot);
+      code='_group('+p+','+key+',"'+mode+'",'+count+',['+ids.join(',')+'],'+project+')';
     }
     else {
       need(',');
@@ -302,16 +335,14 @@ function _part(r,rank,value) {
   if (r.kind!=='combination' || rank>=r.values.length) throw Error('E_SELECTION_MISSING_PART');
   return value ? r.values[rank].value : BigInt(r.values[rank].index);
 }
-function _group(p,k,mode,count,channels) {
-  p.plan.putCombination(k,channels,mode,count);
-  p.timers.delete(k);
+function _group(p,k,mode,count,channels,project) {
+  p.plan.putCombination(k,channels,mode,count,{},project);
 }
-function _plan() { return {plan:new _Plan(),timers:new Set()}; }
-function _put(p,k,c) { p.plan.put(k,c); p.timers.delete(k); }
-function _remove(p,k) { p.plan.remove(k); p.timers.delete(k); }
+function _plan() { return {plan:new _Plan()}; }
+function _put(p,k,c) { p.plan.put(k,c); }
+function _remove(p,k) { p.plan.remove(k); }
 function _after(p,k,ms) {
   p.plan.putDeadline(k,BigInt(Math.floor(performance.now()))+ms);
-  p.timers.add(k);
 }
 export async function main() {
   let wake;
@@ -325,10 +356,16 @@ export async function main() {
     return _start(p,false,projections);
   }
   function _start(p,live,projections) {
-    const ticket={result:null,timers:live?p.timers:new Set(p.timers)};
+    const pinned=p.plan.hasDeadline;
+    const ticket={result:null,hasTimer:live?()=>p.plan.hasDeadline:()=>pinned};
     _lane.park(p.plan,r=>{
       ticket.result=r;
-      if (projections) {
+      if (r.projection) {
+        try {
+          const {key,index,version}=r;
+          ticket.result={kind:'value',key,index,version,value:r.projection(r)};
+        } catch (error) { ticket.failure=error; }
+      } else if (projections) {
         try { ticket.value=projections[r.index](r); }
         catch (error) { ticket.failure=error; }
       }
@@ -340,7 +377,7 @@ export async function main() {
   async function _join(ticket) {
     while (!ticket.result) {
       if (_lane.ready) await _lane.runOne();
-      else if (ticket.timers.size) await new Promise(resolve=>{wake=resolve;});
+      else if (ticket.hasTimer()) await new Promise(resolve=>{wake=resolve;});
       else throw Error('E_LIVE_SELECT_NO_PRODUCER');
     }
     if (ticket.result.kind==='failed') throw ticket.result.error;

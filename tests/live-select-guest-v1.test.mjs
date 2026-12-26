@@ -210,3 +210,31 @@ test('partial selection exposes no unproven payload and retains the losing value
     mixed.replace('const Future','p.put(1,approved); const Future')
   ]) assert.throws(()=>compileLiveSelectV1(src),/E_LIVE_SELECT_PROFILE/);
 });
+
+const mixedPlan=base+channel+'val Channel<bool> flag = Channel.new<bool>(1); ';
+const projected='p.add_all(7,ch >> val n,flag >> val ok -> { if ok then return n + 1; fi return n - 1; }); ';
+test('typed projections follow the committed generation through edits before resume',async()=>{
+  await guest(mixedPlan+pending+projected+
+    'p.disable(7); writech flag,false; writech ch,43; p.enable(7); p.clear(); '+
+    'p.add_all(7,flag >> val x,ch >> val y -> 0); '+done,async main=>assert.equal(await main(),42n));
+  await guest(mixedPlan+projected+'const Future<Selection<int>> f = select from p; '+
+    'p.clear(); writech flag,true; writech ch,41; '+done,async main=>assert.equal(await main(),42n));
+});
+test('partial typed quorum hides missing inputs and preserves a losing channel',async()=>{
+  await guest(mixedPlan+'val Channel<int> tail = Channel.new<int>(1); '+
+    'writech flag,false; writech ch,1; writech tail,40; '+pending+
+    'p.add_quorum(4,2,flag >> val ok,ch >> val x,tail >> val y -> 2); '+
+    'const Selection<int> a = await f; p.clear(); p.put(5,tail); '+
+    'const Selection<int> b = await select from p; return a.value + b.value; }',
+    async main=>assert.equal(await main(),42n));
+  for (const bad of ['p.add_any(1,flag >> val ok,ch >> val x -> x);',
+    'p.add_all(1,flag >> val ok,ch >> val x -> ok);',
+    'p.add_all(1,flag,ch >> val x -> x);',
+    'p.add_all(1,flag >> val ok,ch >> val ok -> 1);',
+    'p.add_all(1,flag,ch);'])
+    assert.throws(()=>compileLiveSelectV1(mixedPlan+bad+pending+done),/expected available|bind every|duplicate|requires Channel/);
+});
+test('disabled deadlines do not keep an otherwise idle root waiting',async()=>{
+  await guest(base+'p.put_after(2,60000); '+pending+'p.disable(2); '+done,
+    async main=>assert.rejects(main(),/NO_PRODUCER/));
+});

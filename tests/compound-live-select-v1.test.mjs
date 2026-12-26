@@ -243,3 +243,28 @@ test('live timer staging failure preserves old wait, FIFO and cancellation handl
   assert.equal(w.cancel(),false);
   empty([a,b]);
 });
+
+test('paused membership retains positions and releases live subscriptions atomically',async()=>{
+  const [a,b,c]=channels(), p=new Plan();
+  p.put(1,a); p.putCombination(2,[b,c],'all');
+  const live=p.selectLive(), pinned=p.select();
+  assert.ok(p.disable(2)); assert.ok(!p.disable(2)); assert.ok(p.contains(2));
+  assert.equal(b.pendingReaders,1);
+  assert.ok(p.disable(1)); assert.equal(p.version,4);
+  assert.throws(()=>p.select(),/empty/);
+  b.tryWrite(1n); c.tryWrite(2n);
+  assert.equal((await pinned.future).version,2);
+  empty([a,b,c]);
+  b.tryWrite(3n); c.tryWrite(4n);
+  assert.ok(p.enable(2)); assert.equal((await live.future).index,1);
+  const wait=p.selectLive();
+  assert.ok(p.clear()); assert.ok(!p.clear()); empty([a,b,c]);
+  assert.ok(wait.cancel()); assert.equal(p.pending,0);
+});
+test('failed enable restores every live wait and leaves the version unchanged',()=>{
+  const [a,b]=channels(2,1), p=new Plan();
+  p.putCombination(1,[a,b],'all'); p.disable(1);
+  const x=p.selectLive(),y=p.selectLive();
+  assert.throws(()=>p.enable(1)); empty([a,b]); assert.equal(p.version,2);
+  y.cancel(); assert.ok(p.enable(1)); x.cancel(); empty([a,b]);
+});

@@ -83,7 +83,8 @@ export class DynamicI64ReadPlan {
   }
 
   // One arm and one policy history, regardless of constituent count.
-  putCombination(key, channels, mode, quorum, config = {}) {
+  putCombination(key, channels, mode, quorum, config = {}, projection = undefined) {
+    if (projection!==undefined && typeof projection!=='function') throw TypeError('invalid projection');
     if (!Array.isArray(channels) || channels.length < 2 || channels.length > 64)
       throw new RangeError('combination requires 2..64 reads');
     const sources = [];
@@ -105,7 +106,7 @@ export class DynamicI64ReadPlan {
       params[k] = d.value;
     }
     const policy = new ReadyPolicyState(params,256);
-    this.#put(key,{kind:'group',sources,quorum,mode,policy});
+    this.#put(key,{kind:'group',sources,quorum,mode,policy,projection});
   }
 
   putMailbox(key, source) {
@@ -143,6 +144,27 @@ export class DynamicI64ReadPlan {
     if (this.#entries.size >= LIMIT && !this.#entries.has(key))
       throw new RangeError('read plan exceeds 256 channels');
     this.#publish(new Map(this.#entries).set(key, arm));
+  }
+
+  contains(key) { requireKey(key); return this.#entries.has(key); }
+  get hasDeadline() {
+    for (const arm of this.#entries.values())
+      if (!arm.paused && arm.kind==='deadline') return true;
+    return false;
+  }
+  clear() {
+    if (!this.size) return false;
+    this.#publish(new Map());
+    return true;
+  }
+  enable(key) { return this.#pause(key,false); }
+  disable(key) { return this.#pause(key,true); }
+  #pause(key,paused) {
+    requireKey(key);
+    const arm=this.#entries.get(key);
+    if (!arm || Boolean(arm.paused)===paused) return false;
+    this.#publish(new Map(this.#entries).set(key,{...arm,paused}));
+    return true;
   }
 
   remove(key) {
@@ -292,8 +314,8 @@ class ReadEngine {
   #begin(live, deliver) {
     if (this.#pending >= this.#maxPending)
       throw new RangeError('read plan pending capacity exhausted');
-    if (!live && !this.size) throw new RangeError('cannot select from an empty read plan');
-    const wait = {current:null,result:null,probe:deliver===null};
+    if (!live && !this.#generation.arms.some(a=>!a.paused)) throw new RangeError('cannot select from an empty read plan');
+    const wait = {live,current:null,result:null,probe:deliver===null};
     wait.finish = receipt => {
       wait.result = Object.freeze(receipt);
       wait.current = null;
@@ -342,6 +364,10 @@ class ReadEngine {
         // Check every group before committing a sibling. A bad deadline
         // cannot masquerade as an ordinary miss or spend a FAIR turn.
         for (const slot of slots) {
+          if (slot.arm.paused) {
+            if (!wait.live) exhausted++;
+            continue;
+          }
           if (slot.arm.kind !== 'group') continue;
           if (!slot.disabled) {
             const gate = slot.arm.policy.next_eligible(now);
@@ -384,6 +410,8 @@ class ReadEngine {
           generation.cursor = (index+1) % slots.length;
           const receipt = group ? {kind:'combination',mode:arm.mode,values:group.values,index}
             : {...outcome(arm.kind,binding.cell),index};
+          // Capture the winning generation. Only the actor lane runs the projection.
+          if (group && arm.projection) receipt.projection=arm.projection;
           if (keys !== null) Object.assign(receipt,{key:keys[index],version});
           wait.finish(receipt);
           if (group) group.publish();
@@ -438,6 +466,10 @@ class ReadEngine {
         };
         // Arm cleanup first so partial admission of a group is reversible.
         reg.arm(retire);
+        if (arm.paused) {
+          slots.push({index,arm,parts,reg,timer,retire,disabled:true});
+          continue;
+        }
         let disabled = false;
         if (arm.kind === 'group') {
           const gate = arm.policy.next_eligible(clock());
