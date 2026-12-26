@@ -10,6 +10,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {pathToFileURL} from 'node:url';
 import {compile_durable_counter_actor_v1 as compile} from '../src/transpile-worker.mjs';
+import {provisionBank} from './fixtures/durable-bank-store.mjs';
 
 // Restricted Atto counter guests own sequence issuance and credit arithmetic.
 // Node owns transport, debit, durability, fencing and crash injection.
@@ -103,6 +104,7 @@ for (const {cut,beforeRetry,observation} of profile.cases) {
       }
       rmSync(dir,{recursive:true,force:true});
     });
+    provisionBank(dir);
     const sender = emit(dir,'count');
     emit(dir,'balance');
     let issue;
@@ -151,3 +153,42 @@ for (const {cut,beforeRetry,observation} of profile.cases) {
     inspect(dir,profile.final[1],profile.final[2]);
   });
 }
+
+// Baseline JS guest only: prove recovery never recreates a missing database
+// and that suppressed/rewritten effect receipts roll back together with credit.
+if(backend==='JS')test('bank provision and recovery fail closed on missing or rewritten evidence',{timeout:30000},async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'atto-bank-'));
+  t.workers=[];
+  t.after(async()=>{
+    for(const {child,exit} of t.workers){
+      if(child.exitCode===null&&child.signalCode===null)child.kill();
+      await exit;
+    }
+    rmSync(dir,{recursive:true,force:true});
+  });
+  emit(dir,'balance');
+  await assert.rejects(start(t,dir,'normal'),/exited before listening/);
+  assert.throws(()=>readFileSync(join(dir,'bank.db')), /ENOENT/);
+  provisionBank(dir);
+  assert.throws(()=>provisionBank(dir),/EEXIST/);
+  const receiver=await start(t,dir,'normal');
+  const db=new DatabaseSync(join(dir,'bank.db'));
+  try{
+    db.exec("CREATE TRIGGER reject_receipt BEFORE INSERT ON receipts BEGIN SELECT RAISE(IGNORE); END");
+    assert.equal(await receiver.send(1,70),'rejected');
+    inspect(dir,0,0);
+    db.exec("DROP TRIGGER reject_receipt; CREATE TRIGGER rewrite_receipt AFTER INSERT ON receipts BEGIN UPDATE receipts SET op=999 WHERE op=NEW.op; END");
+    assert.equal(await receiver.send(1,70),'rejected');
+    inspect(dir,0,0);
+    db.exec("DROP TRIGGER rewrite_receipt");
+    assert.equal(await receiver.send(1,70),'ok 70');
+    assert.equal(await receiver.send(1,70),'ok 70');
+    inspect(dir,70,1);
+    // Deleting a receipt is not a reason to reapply its debit on restart.
+    db.exec("DELETE FROM receipts WHERE op=1");
+    assert.equal(await receiver.send(1,70),'rejected');
+    inspect(dir,70,0);
+    await assert.rejects(start(t,dir,'normal'),/exited before listening/);
+    inspect(dir,70,0);
+  }finally{db.close();}
+});
