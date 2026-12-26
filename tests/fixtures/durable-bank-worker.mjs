@@ -5,6 +5,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {pathToFileURL} from 'node:url';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
+import {openBank,validateBank} from './durable-bank-store.mjs';
 
 const [dir, cut] = process.argv.slice(2);
 const credit = process.env.ATTO_BANK_ADAPTER
@@ -12,22 +13,7 @@ const credit = process.env.ATTO_BANK_ADAPTER
   : process.env.ATTO_BANK_LLVM_BUILD
   ? createRequire(import.meta.url)(join(dir,'balance.node'))
   : (await import(pathToFileURL(join(dir,'balance.mjs')))).atto_durable_transition_v1;
-const db = new DatabaseSync(join(dir,'bank.db'));
-db.exec(`
-  PRAGMA journal_mode=WAL;
-  PRAGMA synchronous=FULL;
-  PRAGMA busy_timeout=2000;
-  CREATE TABLE IF NOT EXISTS bank (
-    id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL,
-    debit_balance INTEGER NOT NULL CHECK(debit_balance>=0),
-    credit_balance INTEGER NOT NULL CHECK(credit_balance>=0),
-    CHECK(debit_balance+credit_balance=1000)
-  ) STRICT;
-  INSERT OR IGNORE INTO bank VALUES(1,1,1000,0);
-  CREATE TABLE IF NOT EXISTS receipts (
-    op INTEGER PRIMARY KEY, amount INTEGER NOT NULL, result INTEGER NOT NULL
-  ) STRICT;
-`);
+const db = openBank(dir);
 const read = db.prepare('SELECT * FROM bank WHERE id=1');
 const prior = db.prepare('SELECT * FROM receipts WHERE op=?');
 const write = db.prepare(`UPDATE bank SET debit_balance=debit_balance-?,credit_balance=?
@@ -46,7 +32,7 @@ function apply(frame) {
   }
   db.exec('BEGIN IMMEDIATE');
   try {
-    const state = read.get();
+    const state = validateBank(db);
     if (state.epoch!==epoch) return 'fenced';
     const existing = prior.get(op);
     if (existing) return existing.amount===amount ? 'ok '+existing.result : 'conflict';
@@ -54,11 +40,19 @@ function apply(frame) {
     const next = credit(BigInt(state.credit_balance),1n,BigInt(amount));
     if (next<0n || write.run(amount,next,epoch,amount).changes!==1) return 'rejected';
     if (cut==='after-write') process.kill(process.pid,'SIGKILL');
-    record.run(op,amount,next);
+    if(record.run(op,amount,next).changes!==1)throw Error('receipt suppressed');
+    const durable=prior.get(op);
+    if(!durable || durable.op!==op || durable.amount!==amount || BigInt(durable.result)!==next)
+      throw Error('receipt readback mismatch');
+    const checked=validateBank(db);
+    if(checked.epoch!==epoch || checked.debit_balance!==state.debit_balance-amount ||
+       BigInt(checked.credit_balance)!==next)throw Error('effect readback mismatch');
     if (cut==='before-commit') process.kill(process.pid,'SIGKILL');
     db.exec('COMMIT');
     if (cut==='after-commit') process.kill(process.pid,'SIGKILL');
     return 'ok '+next;
+  } catch {
+    return 'rejected';
   } finally {
     if (db.isTransaction) db.exec('ROLLBACK');
   }
