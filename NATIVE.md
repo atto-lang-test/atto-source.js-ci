@@ -11,12 +11,16 @@ pub fnc main(): int { return m.maximum(-2, 42); }
 ```
 
 Call compileNativeNodeMain(source, config) from the native-host.node subpath
-and await the returned object's main(). Supply trusted absolute python, driver
-(tools/native.py), store and lock paths, profile regular, package math,
-symbol maximum and signature i64,i64->i64. Treat the lock, driver, interpreter,
-helper, environment and its libraries as host-owned immutable inputs.
-Do not expose this API or configuration to tenants. One child per call.
-No actor cancellation, general FFI, generated bindings or cached native IR yet.
+and await the returned object's main(). Use profile regular, mode project,
+package math, symbol maximum, signature i64,i64->i64, the operator-approved
+SHA-256 digest (digest), and absolute paths for helper (build/pinned), store
+(private directory), manager (atto-package) and manifest (.atto.pkg.toml).
+The host controls the binaries, target, entire config and immutable project.
+Never expose them to tenants. Mode standalone omits manager and manifest and
+is only for trusted host-owned calls outside a project. No untrusted artifacts,
+in-process sandbox, general FFI, callbacks or actor cancellation are supported.
 
-Run node --test tests/native-import.test.mjs. After make in the ABI checkout,
-run node tests/native-linux.mjs /absolute/abi/root /absolute/python3 on Linux.
+Run node --test tests/native-import.test.mjs. After make in atto-native-deps-abi.c
+PR 1 and cargo build --locked in atto-package.rs PR 6, run
+node tests/native-linux.mjs /absolute/abi/root /absolute/path/to/atto-package.
+Omit the final argument to exercise standalone mode.
