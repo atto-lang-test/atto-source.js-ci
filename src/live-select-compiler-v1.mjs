@@ -45,6 +45,7 @@ export function compileLiveSelectUnit(source) {
   }
   function ref(type) {
     const slot = slots.get(name());
+    if (slot?.type==='unproven') fail('expected available '+slot.payload+' binding, guard with selected()');
     if (!slot || slot.type !== type || slot.used) fail('expected available '+type);
     return slot;
   }
@@ -77,22 +78,47 @@ export function compileLiveSelectUnit(source) {
     if (channel.payload!=='int') fail('SelectPlan<int> requires Channel<int>');
     return channel.id;
   }
-  function projection() {
-    if (!eat('{')) return integer();
-    need('if'); const guard=boolean(); need('then'); need('return');
-    const yes=integer(); need(';'); need('fi'); need('return');
-    const no=integer(); need(';'); need('}');
-    return '('+guard+'?'+yes+':'+no+')';
-  }
   function compileProjection(hir,mir,mode,bindings) {
-      if (hir.shape==='product') bindings.forEach((local,j)=>{
-        const input=hir.inputs[j];
-        const raw=mode ? '_r.values['+input.ordinal+'].value' : '_r.value';
-        slots.set(local,{type:input.payload,id:mir.decode[j]==='bool01'?'_bool('+raw+')':raw});
-      });
-      const project='(_r)=>'+projection();
-      for (const local of bindings) slots.delete(local);
-      return project;
+    const partial=hir.shape==='alternatives';
+    function hide(j) {
+      slots.set(bindings[j],{type:'unproven',payload:hir.inputs[j].payload});
+    }
+    function bind(j) {
+      const input=hir.inputs[j];
+      const raw=partial ? '_m'+j+'.value' :
+        mode ? '_r.values['+input.ordinal+'].value' : '_r.value';
+      slots.set(bindings[j],{type:input.payload,id:mir.decode[j]==='bool01'?'_bool('+raw+')':raw});
+    }
+    // A presence check refines exactly one binding in its true branch.
+    // Use the source ordinal, never the compact receipt rank or payload truthiness.
+    function branch(depth) {
+      if (depth>64) fail('projection nesting limit');
+      if (eat('return')) { const code=integer(); need(';'); return code; }
+      need('if');
+      let guard, member=-1;
+      if (peek().value==='selected' && tokens[i+1]?.value==='(') {
+        i+=2;
+        member=bindings.indexOf(name());
+        if (!partial || member<0 || slots.get(bindings[member])?.type!=='unproven') fail('expected unresolved arm binding');
+        need(')');
+        bind(member);
+        guard='_m'+member+'!==undefined';
+      } else guard=boolean();
+      need('then');
+      const yes=branch(depth+1);
+      if (member>=0) hide(member);
+      need('fi');
+      const no=branch(depth+1);
+      const expr='('+guard+'?'+yes+':'+no+')';
+      if (member<0) return expr;
+      return '((_m'+member+')=>'+expr+')(_r.values.find(v=>v.index==='+member+'))';
+    }
+    bindings.forEach((_,j)=>partial ? hide(j) : bind(j));
+    let code;
+    if (eat('{')) { code=branch(0); need('}'); }
+    else code=integer();
+    for (const local of bindings) slots.delete(local);
+    return '(_r)=>'+code;
   }
   // Arm words are contextual. The existing lexer emits two > tokens
   // for receive. Each logical arm owns one projection and one FAIR slot.
@@ -234,8 +260,25 @@ export function compileLiveSelectUnit(source) {
       const encoded=ch.payload==='bool'?'('+boolean()+'?1n:0n)':integer();
       return 'if (!'+ch.id+'.tryWrite('+encoded+')) throw Error("E_LIVE_WRITE_WOULD_BLOCK")';
     }
-    const {id:p,widths,paused} = ref('SelectPlan');
+    return planEdit(null);
+  }
+  function planEdit(owner) {
+    const plan=ref('SelectPlan');
+    if (owner && owner!==plan) fail('edit must target its own plan');
+    const {widths,paused}=plan;
+    const p=owner ? '_draft' : plan.id;
     need('.');
+    if (eat('edit')) {
+      if (owner) fail('nested plan edit');
+      need('{');
+      const edits=[];
+      while (!eat('}')) {
+        if (++statements>256) fail('statement limit');
+        edits.push(planEdit(plan)+';');
+        need(';');
+      }
+      return p+'.plan.edit(plan=>{const _draft={plan};'+edits.join('')+'})';
+    }
     const method = ['enable','disable','clear','put','remove','put_after','add_all','add_any','add_quorum'].find(eat);
     if (!method) fail('unsupported plan method');
     need('(');

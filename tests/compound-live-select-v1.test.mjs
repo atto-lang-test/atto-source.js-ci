@@ -268,3 +268,41 @@ test('failed enable restores every live wait and leaves the version unchanged',(
   assert.throws(()=>p.enable(1)); empty([a,b]); assert.equal(p.version,2);
   y.cancel(); assert.ok(p.enable(1)); x.cancel(); empty([a,b]);
 });
+
+test('one batch publication across all live waits, with rollback on the last reservation',async()=>{
+  const [old,mid,last]=channels(3,2), p=new Plan();
+  p.put(1,old);
+  const x=p.selectLive(), y=p.selectLive();
+  const block=new Plan(); block.put(1,last);
+  const held=block.select();
+  mid.tryWrite(99n);
+  const batch=d=>{ d.clear(); d.put(2,mid); d.put(2,last); };
+  assert.throws(()=>p.edit(batch));
+  assert.equal(old.pendingReaders,2); assert.equal(last.pendingReaders,1);
+  assert.equal(mid.pendingReaders,0); assert.equal(p.version,1);
+  assert.deepEqual(p.keys(),[1]);
+  held.cancel(); y.cancel();
+  const snapshot=p.select();
+  last.tryWrite(42n);
+  assert.ok(p.edit(batch));
+  const hit=await x.future;
+  assert.equal(hit.version,2); assert.equal(hit.value,42n);
+  assert.equal(mid.size,1);
+  old.tryWrite(10n);
+  assert.equal((await snapshot.future).version,1);
+  empty([old,mid,last]);
+});
+test('editor expires on error and cannot publish reentrantly',()=>{
+  const p=new Plan(), [a]=channels();
+  p.put(1,a);
+  let escaped;
+  assert.throws(()=>p.edit(d=>{escaped=d; d.clear(); throw Error('abort');}),/abort/);
+  assert.throws(()=>escaped.put(2,a),/expired/);
+  assert.throws(()=>p.edit(()=>{p.clear();}),/draft/);
+  assert.throws(()=>p.edit(()=>{p.selectLive();}),/inside plan edit/);
+  assert.throws(()=>p.edit(()=>{p.edit(()=>{});}),/nested/);
+  assert.throws(()=>p.edit(d=>{d.clear();return 1;}),/return void/);
+  assert.equal(p.edit(d=>{d.remove(99);}),false);
+  assert.equal(p.version,1); assert.equal(p.pending,0);
+  assert.deepEqual(p.keys(),[1]);
+});

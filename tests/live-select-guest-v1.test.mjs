@@ -238,3 +238,22 @@ test('disabled deadlines do not keep an otherwise idle root waiting',async()=>{
   await guest(base+'p.put_after(2,60000); '+pending+'p.disable(2); '+done,
     async main=>assert.rejects(main(),/NO_PRODUCER/));
 });
+
+test('guest batch publishes only final typed group and one generation',async()=>{
+  const setup=mixedPlan+'val Channel<int> late = Channel.new<int>(1); '+pending;
+  const batch='p.edit { p.put(1,ch); p.clear(); '+
+    'p.add_quorum(7,2,late >> val absent,flag >> val ok,ch >> val n -> { '+
+    'if selected(ok) then if selected(n) then if ok then return n + 1; fi '+
+    'return n - 1; fi return 0; fi return 0; }); }; ';
+  await guest(setup+'writech flag,false; writech ch,42; '+batch+
+    'const Selection<int> r = await f; return r.value + r.version; }',
+    async main=>assert.equal(await main(),42n));
+});
+test('only the selected binding is refined and only in the true branch',async()=>{
+  const group='p.add_any(1,flag >> val ok,ch >> val x -> { if selected(x) then return x; fi return 42; }); ';
+  await guest(mixedPlan+pending+group+'writech flag,false; '+done,async main=>assert.equal(await main(),42n));
+  for (const bad of [group.replace('return 42','return x'),group.replace('selected(x)','selected(ok)'),
+    group.replace('selected(x)','selected(ch)'), 'p.edit { p.edit { p.clear(); }; };',
+    'val SelectPlan<int> q = SelectPlan.new<int>(); p.edit { q.clear(); };'])
+    assert.throws(()=>compileLiveSelectV1(mixedPlan+bad+pending+done),/expected available|unresolved|nested|own plan/);
+});

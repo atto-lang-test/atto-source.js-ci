@@ -146,6 +146,33 @@ export class DynamicI64ReadPlan {
     this.#publish(new Map(this.#entries).set(key, arm));
   }
 
+  // Synchronous owner-lane batch. No registration occurs on the draft.
+  edit(apply) {
+    if (this.#engine.editing) throw Error('nested plan edit');
+    let draft=new DynamicI64ReadPlan();
+    draft.#entries=new Map(this.#entries);
+    const editor=Object.create(null);
+    let next;
+    for (const method of ['put','putCombination','putMailbox','putWrite','putFuture',
+                         'putDeadline','remove','clear','enable','disable']) {
+      editor[method]=(...args)=>{
+        if (!draft) throw Error('expired plan editor');
+        return draft[method](...args);
+      };
+    }
+    this.#engine.editing=true;
+    try {
+      if (apply(Object.freeze(editor))!==undefined) throw TypeError('plan edit must return void');
+      if (draft.version) next=draft.#entries;
+    } finally {
+      draft=null;
+      this.#engine.editing=false;
+    }
+    if (!next) return false;
+    this.#publish(next);
+    return true;
+  }
+
   contains(key) { requireKey(key); return this.#entries.has(key); }
   get hasDeadline() {
     for (const arm of this.#entries.values())
@@ -177,6 +204,7 @@ export class DynamicI64ReadPlan {
   }
 
   #publish(next) {
+    if (this.#engine.editing) throw Error('mutate the draft only');
     if (this.#version === Number.MAX_SAFE_INTEGER)
       throw new RangeError('read plan version exhausted');
     let total = 0;
@@ -312,6 +340,7 @@ class ReadEngine {
   }
 
   #begin(live, deliver) {
+    if (this.editing) throw Error('selection inside plan edit');
     if (this.#pending >= this.#maxPending)
       throw new RangeError('read plan pending capacity exhausted');
     if (!live && !this.#generation.arms.some(a=>!a.paused)) throw new RangeError('cannot select from an empty read plan');
