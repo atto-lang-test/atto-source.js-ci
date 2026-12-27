@@ -11,6 +11,7 @@
     "./build-package": "./src/build-package.mjs",
     "./host-bridge": "./src/host-bridge.mjs",
     "./host-bridge.node": "./src/host-bridge.node.mjs",
+    "./native-host.node": "./src/native-host.node.mjs",
     "./package-admission": "./src/package-admission.mjs",
     "./load-trusted-package.node": "./src/load-trusted-package.node.mjs",
     "./scalar-ir": "./src/scalar-ir.mjs",
