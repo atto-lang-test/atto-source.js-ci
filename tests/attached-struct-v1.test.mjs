@@ -190,3 +190,44 @@ test('virtual struct make shares checked overloads and replacement semantics',as
     assert.throws(()=>build(expr),expr);
   assert.throws(()=>compileAttachedStruct(source.replace('self.y=2;','').replace('Point(40,2)','Point::make()')),/missing initialization/);
 });
+
+const abcd=`define struct Abcd {
+  int foo
+  bool bar
+} with {
+  constructor(int foo) {
+    self.foo = 5;
+    self.bar = true
+  }
+  constructor(int foo, bool bar) { self.foo = foo + 1; self.bar = true; }
+}`;
+const program=(bindings,result='x.foo')=>abcd+' pub fnc main():int { '+bindings+' return '+result+'; }';
+test('qualified shape skips even an exact constructor and preserves field order',async()=>{
+  for(const [expr,want] of [['(5)',5n],['{5,true}',5n],['(41)',5n],['(41,false)',42n],['{41,false}',41n]]){
+    const code=compileAttachedStruct(program('const Abcd x = Abcd::make'+expr+';'));
+    assert.equal(await run(code),want);
+  }
+  assert.equal(await run(compileAttachedStruct(program('let x = Abcd::make(0); x = Abcd::make{40+2,false};'))),42n);
+  for(const expr of ['{}','{5}','{5,1}','{true,5}','{5,true,1}','{5,true)','(5,true}','{foo:5,bar:true}'])
+    assert.throws(()=>compileAttachedStruct(program('const Abcd x = Abcd::make'+expr+';')),/E_ATTACHED_STRUCT/);
+  assert.throws(()=>compileAttachedStruct(program('const Abcd x = Abcd::make{1,true}; x = Abcd::make(2);')),/immutable/);
+});
+test('nested qualified shape copies nominal values and checks nested types',async()=>{
+  const src=abcd+` define struct Pair { Abcd a; Abcd b; } with {
+    constructor(Abcd a, Abcd b){self.a=a;self.b=b;}
+  } fnc main():int {
+    let a = Abcd::make{40,false};
+    const Pair p = Pair::make{a,Abcd::make{2,true}};
+    a = Abcd::make(9);
+    return p.a.foo+p.b.foo;
+  }`;
+  assert.equal(await run(compileAttachedStruct(src)),42n);
+  assert.throws(()=>compileAttachedStruct(src.replace('{a,Abcd','{1,Abcd')),/shape field type/);
+});
+
+test('direct shape preserves boolean fields and skips trapping constructor arithmetic',async()=>{
+  const source=program('const Abcd x = Abcd::make{9223372036854775807,false}; const Abcd y = Abcd::make(x.bar);','y.foo')
+    .replace('} with {','} with { constructor(bool b){ if(b){self.foo=0;}else{self.foo=42;} self.bar=b; }');
+  assert.equal(await run(compileAttachedStruct(source)),42n);
+  await assert.rejects(run(compileAttachedStruct(source.replace('{9223372036854775807,false}','(9223372036854775807,false)'))),/E_OVERFLOW/);
+});
