@@ -49,13 +49,15 @@ class Reader{
   formals(){this.need('(');const f=[];if(!this.eat(')')){do{const type=this.type(),name=this.name();demand(!f.some(x=>x.name===name)&&!this.owners.has(name),'duplicate formal');f.push({type,name});demand(f.reduce((n,x)=>n+this.leaves(x.type).length,0)<=8,'formal budget')}while(this.eat(','));this.need(')')}return f}
   path(){let n=this.name();while(this.eat('.')){n+='.'+this.name();demand(n.length<=1024,'path budget')}return n}
   decl(){
-    let name;if(this.eat('define')){this.need('struct');name=this.name()}else{this.need('type');name=this.name();this.need('=');this.need('struct')}
+    const named=this.peek()==='define';let name;if(this.eat('define')){this.need('struct');name=this.name()}else{this.need('type');name=this.name();this.need('=');this.need('struct')}
     demand(!this.owners.has(name)&&this.owners.size<16,'duplicate owner/limit');
-    const o={name,index:this.owners.size,fields:[],leaves:[],ctors:[],methods:new Map()};this.need('{');
-    while(!this.eat('}')){const type=this.type(),field=this.name();if(!this.eat(';'))demand(this.t.lineBreaks.has(this.i),'expected field terminator');demand(!o.fields.some(f=>f.name===field),'duplicate field');o.fields.push({name:field,type});for(const l of this.leaves(type))o.leaves.push({path:field+(l.path?'.'+l.path:''),type:l.type});demand(o.leaves.length<=8,'leaf limit')}
+    const o={name,index:this.owners.size,fields:[],leaves:[],ctors:[],methods:new Map()};
+    const close=named&&this.eat('as')?'end':'}';
+    if(close==='}')this.need('{');
+    while(!this.eat(close)){const type=this.type(),field=this.name();if(!this.eat(';'))demand(this.t.lineBreaks.has(this.i),'expected field terminator');demand(!o.fields.some(f=>f.name===field),'duplicate field');o.fields.push({name:field,type});for(const l of this.leaves(type))o.leaves.push({path:field+(l.path?'.'+l.path:''),type:l.type});demand(o.leaves.length<=8,'leaf limit')}
     demand(o.fields.length,'empty struct');
-    do{this.need('with');if(this.eat('{')){demand(this.peek()!=='}','empty attachment');while(!this.eat('}'))this.member(o)}else this.member(o)}while(this.peek()==='with');
-    demand(o.ctors.length,'constructor required');this.resolveDelegates(o);this.owners.set(name,o);
+    while(this.eat('with')){if(this.eat('{')){demand(this.peek()!=='}','empty attachment');while(!this.eat('}'))this.member(o)}else this.member(o)}
+    this.owners.set(name,o);
   }
   // Experimental opt-in v2 subset: one exact sibling edge, no extra body.
   resolveDelegates(o){
@@ -150,10 +152,65 @@ class Reader{
     }
     return {initialized,code:body.join('')};
   }
-  member(o){
+  // Collect nominal owners first so a declaration can precede its owner.
+  externalMember(){
+    const named=this.eat('define');
+    const visible=this.eat('pub');
+    const kind=this.peek();
+    demand(kind==='constructor'||kind==='mtd','expected constructor or mtd');
+    this.i++;
+    if(named)this.need('on');
+    else { demand(kind==='constructor','expected owner header');this.need('('); }
+    const owner=this.name();
+    if(!named)this.need(')');
+    else if(kind==='constructor')this.eat('with');
+    const start=this.i;
+    while(this.peek()!=='{'){
+      demand(this.peek()!==undefined&&this.peek()!=='define','missing member body');
+      this.i++;
+    }
+    this.need('{');
+    let depth=1;
+    while(depth){
+      demand(this.peek()!==undefined,'unterminated member body');
+      const token=this.t[this.i++];
+      if(token==='{')depth++;
+      if(token==='}')depth--;
+    }
+    return {owner,kind,start,end:this.i,visible,legacy:!named};
+  }
+  declarations(){
+    const pending=[];
+    while(['define','type','constructor'].includes(this.peek())||(this.peek()==='pub'&&this.t[this.i+1]==='constructor')){
+      if(this.peek()==='type'&&this.t[this.i+2]==='='&&this.t[this.i+3]==='<'){
+        this.seedBundle();
+        continue;
+      }
+      demand(!this.seed,'nominal declarations must precede seed');
+      if(this.peek()!=='type'&&!(this.peek()==='define'&&this.t[this.i+1]==='struct'))pending.push(this.externalMember());
+      else this.decl();
+    }
+    const resume=this.i;
+    for(const item of pending){
+      const owner=this.owners.get(item.owner);
+      demand(owner,'unknown member owner');
+      this.i=item.start;
+      this.member(owner,item.kind,item.legacy);
+      demand(this.i===item.end,'invalid member boundary');
+      if(item.kind==='constructor')owner.ctors.at(-1).pub=item.visible;
+      else [...owner.methods.values()].at(-1).pub=item.visible;
+    }
+    this.i=resume;
+    for(const owner of this.owners.values()){
+      demand(owner.ctors.length,'constructor required');
+      this.resolveDelegates(owner);
+    }
+  }
+  member(o,kind=null,legacy=false){
     demand(++this.members<=64,'member limit');
-    if(this.eat('constructor')){
+    if(kind==='constructor'||(!kind&&this.eat('constructor'))){
       const f=this.formals(),assign=new Map();demand(!o.ctors.some(c=>c.formals.map(x=>x.type).join(',')===f.map(x=>x.type).join(',')),'duplicate constructor');
+      if(legacy&&this.eat(':'))this.need('self');
       this.need('{');
       if(this.eat('constructor')){
         demand(this.delegation,'constructor delegation profile disabled');
@@ -178,7 +235,7 @@ class Reader{
       const slots=[];for(const field of o.fields){const j=assign.get(field.name);if(scalar(field.type))slots.push(params[j]);else for(let k=0;k<this.leaves(field.type).length;k++)slots.push(params[j]+'['+k+']')}
       this.code.push('function '+id+'('+params.join(',')+'){return ['+slots.join(',')+'];}');o.ctors.push({formals:f,id,fieldParams:o.fields.map(field=>assign.get(field.name))});return;
     }
-    const mut=this.eat('mut');this.need('mtd');let name,f,result;
+    const mut=!kind&&this.eat('mut');if(!kind)this.need('mtd');let name,f,result;
     if(['int','bool','void'].includes(this.peek())){result=this.peek();this.i++;demand(this.eat('•')||this.eat('<-')||this.eat('*'),'return marker');name=this.name();f=this.formals()}
     else{name=this.name();f=this.formals();demand(this.eat('->')||this.eat(':'),'result marker');result=this.eat('void')?'void':this.type()}
     demand(!o.methods.has(name)&&f.every(x=>scalar(x.type)),'method profile');demand(o.leaves.length+f.length<=8,'method frame budget');
@@ -385,7 +442,8 @@ class Reader{
   }
   invoke(){const n=this.name(),v=this.values.get(n);demand(v?.mut,'immutable receiver');this.need('.');const name=this.name(),m=this.owners.get(v.type).methods.get(name);demand(m?.mut,'mutable method');this.need('(');const args=[];if(!this.eat(')')){do{demand(args.length<m.formals.length,'mutation arity');const a=this.expr(null);demand(a.type===m.formals[args.length].type,'mutation type');args.push(a.code)}while(this.eat(','));this.need(')')}demand(args.length===m.formals.length,'mutation arity');this.need(';');return m.id+'('+[v.code,...args].join(',')+');'}
   finish(){
-    while(['define','type'].includes(this.peek())){if(this.peek()==='type'&&this.t[this.i+2]==='='&&this.t[this.i+3]==='<')this.seedBundle();else{demand(!this.seed,'nominal declarations must precede seed');this.decl()}}demand(this.owners.size,'owner required');this.eat('pub');this.need('fnc');this.need('main');this.need('(');this.need(')');demand(this.eat('->')||this.eat(':'),'main result');this.need('int');this.need('{');const statements=[];
+    this.declarations();
+    demand(this.owners.size,'owner required');this.eat('pub');this.need('fnc');this.need('main');this.need('(');this.need(')');demand(this.eat('->')||this.eat(':'),'main result');this.need('int');this.need('{');const statements=[];
     while(this.peek()!=='return'){demand(statements.length<128,'statement limit');statements.push((this.peek()==='let'||this.peek()==='val'||this.peek()==='const')?this.bind():this.array&&this.peek()===this.array.name?this.mutateArray():this.t[this.i+1]==='='?this.reassign():this.invoke())}
     this.need('return');const e=this.expr(null);demand(e.type==='int','main result type');this.need(';');this.need('}');demand(this.i===this.t.length,'trailing source');
     return ['// Checked attached struct ESM v1; flattened private scalar values.',
