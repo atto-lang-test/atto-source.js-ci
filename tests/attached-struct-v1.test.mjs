@@ -266,3 +266,68 @@ test('owner header and on header use the same overload set',async()=>{
     assert.throws(()=>compileAttachedStruct(src+'define constructor on A(int y){self.x=y;} '+main),/duplicate constructor/);
   }
 });
+
+const overloadSource=(members,call='A::make(40)',result='a.x')=>
+  'define struct A { int x; } with {'+members+'} fnc main():int { let mut a='+call+'; return '+result+'; }';
+const compileOverloads=src=>compileAttachedStruct(src,{omissionDefaults:true});
+test('exact types and complete calls win independently of overload order',async()=>{
+  const members=[
+    'constructor(int x){self.x=x;}',
+    'constructor(bool b){self.x=1;}',
+    'constructor(int x,int y? ??= 9){self.x=x+y;}',
+    'mtd read(int n):int {return self.x+n;}',
+    'mtd read(bool b):int {return 7;}',
+    'mtd read(int n,bool b? ??= false):int {return 99;}',
+  ];
+  for(const order of [members,[...members].reverse()]){
+    const emit=(call,result)=>compileOverloads(overloadSource(order.join(' '),call,result));
+    assert.equal(await run(emit('A::make(40)','a.read(2)')),42n);
+    assert.equal(await run(emit('A::make(true)','a.read(false)+a.x')),8n);
+    assert.equal(await run(emit('A::make(40,2)')),42n);
+    assert.equal(await run(emit('A::make(40)','a.read(2,false)')),99n);
+  }
+});
+test('trailing literal defaults are opt-in and shared by constructors and methods',async()=>{
+  const members='constructor(int x? ??= 41){self.x=x;} mtd add(int n? ??= 1):int{return self.x+n;}';
+  const src=overloadSource(members,'A::make()','a.add()');
+  assert.throws(()=>compileAttachedStruct(src),/omission profile/);
+  assert.equal(await run(compileOverloads(src)),42n);
+  assert.equal(await run(compileOverloads(src.replace('a.add()','a.add(0)'))),41n);
+  assert.equal(await run(compileOverloads(src.replace('??= 1','??= -1'))),40n);
+  assert.throws(()=>compileOverloads(src.replace('??= 1','??= true')),/default type/);
+  assert.throws(()=>compileOverloads(src.replace('??= 1','??= 1,int y')),/required parameter/);
+});
+test('omission ties, duplicate signatures and implicit conversions fail statically',()=>{
+  const ctor='constructor(int x){self.x=x;}';
+  const a='constructor(int x,int y? ??= 2){self.x=x+y;}';
+  const b='constructor(int x,bool b? ??= false,int z? ??= 3){self.x=x+z;}';
+  for(const pair of [a+b,b+a])assert.throws(()=>compileOverloads(overloadSource(pair)),/ambiguous overload/);
+  const methods='mtd f(int x? ??= 2):int{return x;} mtd f(bool b? ??= true):int{return 3;}';
+  assert.throws(()=>compileOverloads(overloadSource(ctor+methods,undefined,'a.f()')),/ambiguous overload/);
+  assert.throws(()=>compileOverloads(overloadSource(ctor+methods+'mtd f(int y):bool{return true;}')),/method profile|duplicate/);
+  assert.throws(()=>compileOverloads(overloadSource(ctor,'A::make(false)')),/constructor identity/);
+});
+test('mutable overloads resolve using supplied types before receiver checks',async()=>{
+  const members='constructor(int x){self.x=x;} mut mtd add(int n):void{self.x=self.x+n;} mut mtd add(bool b):void{self.x=0;}';
+  const src=overloadSource(members,'A::make(40); a.add(2)');
+  assert.equal(await run(compileOverloads(src)),42n);
+  assert.equal(await run(compileOverloads(src.replace('add(2)','add(false)'))),0n);
+});
+test('indexed selection agrees with exhaustive two-overload filtering',async()=>{
+  const vectors=['','i','b','ii','ib','bi','bb'];
+  const signatures=vectors.flatMap(types=>Array.from({length:types.length+1},(_,required)=>({types,required})));
+  const params=({types,required})=>[...types].map((t,i)=>(t==='i'?'int':'bool')+' p'+i+(i<required?'':'? ??= '+(t==='i'?'0':'false'))).join(',');
+  for(const left of signatures)for(const right of signatures){
+    if(left.types===right.types)continue;
+    const pair=[left,right];
+    const defs=pair.map((s,i)=>'constructor('+params(s)+'){self.x='+i+';}').join(' ');
+    for(const supplied of vectors){
+      const args=[...supplied].map(t=>t==='i'?'1':'true').join(',');
+      const src=overloadSource(defs,'A::make('+args+')');
+      const viable=pair.filter(s=>s.required<=supplied.length&&s.types.startsWith(supplied));
+      const full=viable.find(s=>s.types===supplied);
+      if(full||viable.length===1)assert.equal(await run(compileOverloads(src)),BigInt(pair.indexOf(full??viable[0])));
+      else assert.throws(()=>compileOverloads(src),viable.length?/ambiguous overload/:/constructor identity/);
+    }
+  }
+});
