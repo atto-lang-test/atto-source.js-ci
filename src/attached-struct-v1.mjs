@@ -16,7 +16,7 @@ function tokens(source){
     if((m=/^[ \t\r\n]+/.exec(rest))){i+=m[0].length;continue}
     if(rest.startsWith('//')){i+=2;while(i<source.length&&!/[\r\n]/.test(source[i]))i++;continue}
     if(rest.startsWith('/*')){i+=2;let d=1;while(i<source.length&&d){if(source.startsWith('/*',i)){demand(++d<=64,'comment depth');i+=2}else if(source.startsWith('*/',i)){d--;i+=2}else i++}demand(!d,'unterminated comment');continue}
-    m=/^(?:copy!(?=[ \t\r\n])|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|::|->|<-|&&|\|\||==|!=|<=|>=|[{}\[\]().,;:=+*\-<>•])/.exec(rest);
+    m=/^(?:copy!(?=[ \t\r\n])|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|\?\?=|\?|::|->|<-|&&|\|\||==|!=|<=|>=|[{}\[\]().,;:=+*\-<>•])/.exec(rest);
     demand(m,'unsupported token at '+i);demand(m[0].length<=128,'token length');if(/[\r\n]/.test(source.slice(lastEnd,i)))out.lineBreaks.add(out.length);
     out.push(m[0]);i+=m[0].length;lastEnd=i;
     demand(out.length<=8192,'token budget');
@@ -46,12 +46,64 @@ class Reader{
   name(){const s=this.peek();demand(typeof s==='string'&&/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)&&!reserved.has(s),'identifier');this.i++;return s}
   type(){for(const t of ['int','bool'])if(this.eat(t))return t;const n=this.name();demand(this.owners.has(n),'unknown/recursive nominal type');return n}
   leaves(t){return scalar(t)?[{path:'',type:t}]:this.owners.get(t).leaves}
-  formals(){this.need('(');const f=[];if(!this.eat(')')){do{const type=this.type(),name=this.name();demand(!f.some(x=>x.name===name)&&!this.owners.has(name),'duplicate formal');f.push({type,name});demand(f.reduce((n,x)=>n+this.leaves(x.type).length,0)<=8,'formal budget')}while(this.eat(','));this.need(')')}return f}
+  formals(){
+    this.need('(');
+    const f=[];
+    if(this.eat(')'))return f;
+    do{
+      const type=this.type(),name=this.name();
+      demand(!f.some(x=>x.name===name)&&!this.owners.has(name),'duplicate formal');
+      let fallback;
+      if(this.eat('?')){
+        demand(this.omission&&scalar(type),'scalar omission profile required');
+        this.need('??=');
+        const negative=this.eat('-');
+        demand(negative?/^[0-9]+$/.test(this.peek()):/^(true|false|[0-9]+)$/.test(this.peek()),'literal default required');
+        if(negative)this.i--;
+        fallback=this.atom(null,0);
+        demand(fallback.type===type,'default type mismatch');
+      }else demand(!f.at(-1)?.fallback,'required parameter after omittable');
+      f.push({type,name,fallback});
+      demand(f.reduce((n,x)=>n+this.leaves(x.type).length,0)<=8,'formal budget');
+    }while(this.eat(','));
+    this.need(')');
+    return f;
+  }
+  // Each nominal owner has one trie per member. Only trailing omissions
+  // participate, so each signature visits exactly one path.
+  indexMember(owner,name,member){
+    if(!owner.calls.has(name))owner.calls.set(name,{next:new Map()});
+    let node=owner.calls.get(name);
+    for(const formal of member.formals){
+      if(formal.fallback)node.omitted=node.omitted===undefined?member:null;
+      if(!node.next.has(formal.type))node.next.set(formal.type,{next:new Map()});
+      node=node.next.get(formal.type);
+    }
+    demand(!node.exact,'duplicate signature');
+    node.exact=member;
+  }
+  resolveCall(owner,name,args){
+    let node=owner.calls.get(name);
+    for(const arg of args)node=node?.next.get(arg.type);
+    const target=node?.exact??node?.omitted;
+    demand(target!==null,'ambiguous overload '+name+'('+args.map(a=>a.type).join(',')+')');
+    demand(target,name==='constructor'?'constructor identity':'method identity');
+    for(const formal of target.formals.slice(args.length))args.push(formal.fallback);
+    return target;
+  }
+  methodArgs(depth){
+    const args=[];
+    if(!this.eat(')')){
+      do{demand(args.length<8,'method argument limit');args.push(this.expr(null,1,depth))}while(this.eat(','));
+      this.need(')');
+    }
+    return args;
+  }
   path(){let n=this.name();while(this.eat('.')){n+='.'+this.name();demand(n.length<=1024,'path budget')}return n}
   decl(){
     const named=this.peek()==='define';let name;if(this.eat('define')){this.need('struct');name=this.name()}else{this.need('type');name=this.name();this.need('=');this.need('struct')}
     demand(!this.owners.has(name)&&this.owners.size<16,'duplicate owner/limit');
-    const o={name,index:this.owners.size,fields:[],leaves:[],ctors:[],methods:new Map()};
+    const o={name,index:this.owners.size,fields:[],leaves:[],ctors:[],ctorKeys:new Set(),calls:new Map(),methods:new Map()};
     const close=named&&this.eat('as')?'end':'}';
     if(close==='}')this.need('{');
     while(!this.eat(close)){const type=this.type(),field=this.name();if(!this.eat(';'))demand(this.t.lineBreaks.has(this.i),'expected field terminator');demand(!o.fields.some(f=>f.name===field),'duplicate field');o.fields.push({name:field,type});for(const l of this.leaves(type))o.leaves.push({path:field+(l.path?'.'+l.path:''),type:l.type});demand(o.leaves.length<=8,'leaf limit')}
@@ -203,13 +255,18 @@ class Reader{
     this.i=resume;
     for(const owner of this.owners.values()){
       demand(owner.ctors.length,'constructor required');
+      demand(!owner.ctors.some(c=>c.delegate)||!owner.ctors.some(c=>c.formals.some(f=>f.fallback)),'delegation with omission unsupported');
       this.resolveDelegates(owner);
+      for(const ctor of owner.ctors)this.indexMember(owner,'constructor',ctor);
+      for(const method of owner.methods.values())this.indexMember(owner,method.name,method);
     }
   }
   member(o,kind=null,legacy=false){
     demand(++this.members<=64,'member limit');
     if(kind==='constructor'||(!kind&&this.eat('constructor'))){
-      const f=this.formals(),assign=new Map();demand(!o.ctors.some(c=>c.formals.map(x=>x.type).join(',')===f.map(x=>x.type).join(',')),'duplicate constructor');
+      const f=this.formals(),assign=new Map(),key=f.map(x=>x.type).join(',');
+      demand(!o.ctorKeys.has(key),'duplicate constructor');
+      o.ctorKeys.add(key);
       if(legacy&&this.eat(':'))this.need('self');
       this.need('{');
       if(this.eat('constructor')){
@@ -238,12 +295,14 @@ class Reader{
     const mut=!kind&&this.eat('mut');if(!kind)this.need('mtd');let name,f,result;
     if(['int','bool','void'].includes(this.peek())){result=this.peek();this.i++;demand(this.eat('•')||this.eat('<-')||this.eat('*'),'return marker');name=this.name();f=this.formals()}
     else{name=this.name();f=this.formals();demand(this.eat('->')||this.eat(':'),'result marker');result=this.eat('void')?'void':this.type()}
-    demand(!o.methods.has(name)&&f.every(x=>scalar(x.type)),'method profile');demand(o.leaves.length+f.length<=8,'method frame budget');
+    const key=name+":"+f.map(x=>x.type).join(",");
+    demand(!o.methods.has(key),'duplicate method signature');
+    demand(f.every(x=>scalar(x.type)),'method profile');demand(o.leaves.length+f.length<=8,'method frame budget');
     const env={self:o,params:new Map(f.map((x,i)=>[x.name,val(x.type,'_a'+i)]))};const id='_m'+o.index+'_'+o.methods.size;const params=['_self',...f.map((_,i)=>'_a'+i)];let body=[];
     this.need('{');
     if(mut){demand(result==='void','mutable result');while(!this.eat('}')){if(this.eat('return')){this.need(';');this.need('}');break}this.need('self');this.need('.');const path=this.path(),i=o.leaves.findIndex(l=>l.path===path);demand(i>=0,'unknown field');this.need('=');const e=this.expr(env);this.need(';');demand(e.type===o.leaves[i].type,'mutation type');body.push('_self['+i+']='+e.code+';');demand(body.length<=16,'write budget')}demand(body.length,'empty mutable method')}
-    else{demand(scalar(result)&&f.length===0,'readonly profile');this.need('return');const e=this.expr(env);demand(e.type===result,'return type');this.need(';');this.need('}');body.push('return '+e.code+';')}
-    o.methods.set(name,{id,mut,result,formals:f});this.code.push('function '+id+'('+params.join(',')+'){'+body.join('')+'}');
+    else{demand(scalar(result),'readonly profile');this.need('return');const e=this.expr(env);demand(e.type===result,'return type');this.need(';');this.need('}');body.push('return '+e.code+';')}
+    o.methods.set(key,{name,id,mut,result,formals:f});this.code.push('function '+id+'('+params.join(',')+'){'+body.join('')+'}');
   }
   expr(env,min=1,depth=0){
     demand(depth<32&&++this.nodes<=1024,'expression budget');let a=this.atom(env,depth+1),links=0;
@@ -273,7 +332,7 @@ class Reader{
     }
     const v=this.values.get(n);demand(v,'unknown value');const o=this.owners.get(v.type);
     this.need('.');const first=this.name();
-    if(this.eat('(')){this.need(')');const m=o.methods.get(first);demand(m&&!m.mut&&m.formals.length===0,'readonly method');return val(m.result,m.id+'('+v.code+')')}
+    if(this.eat('(')){const args=this.methodArgs(depth),m=this.resolveCall(o,first,args);demand(!m.mut,'readonly method');return val(m.result,m.id+'('+[v.code,...args.map(a=>a.code)].join(',')+')')}
     let path=first;while(this.eat('.'))path+='.'+this.name();
     const i=o.leaves.findIndex(l=>l.path===path);demand(i>=0,'unknown field');return val(o.leaves[i].type,v.code+'['+i+']')
   }
@@ -334,7 +393,7 @@ class Reader{
     if(this.peek()!=='make'||(this.t[this.i+1]!=='{'&&this.t[this.i+2]!=='{'))return this.operand();
     // Only context shared by all viable prefix signatures may supply an
     // omitted owner. Later arguments never retroactively guess its identity.
-    const viable=owner.ctors.filter(c=>c.formals.length===arity&&c.formals.length>prior.length&&prior.every((a,i)=>a.type===c.formals[i].type));
+    const viable=owner.ctors.filter(c=>c.formals.length>=arity&&c.formals.slice(arity).every(f=>f.fallback)&&c.formals.length>prior.length&&prior.every((a,i)=>a.type===c.formals[i].type));
     const expected=new Set(viable.map(c=>c.formals[prior.length].type));
     if(this.t[this.i+1]==='{')demand(expected.size===1,'ambiguous or missing contextual constructor argument owner');
     const made=this.makeValue(expected.size===1?[...expected][0]:null);
@@ -428,7 +487,7 @@ class Reader{
         this.need('make');
         if(this.peek()==='{')return this.shapeValue(o);
       }
-      this.need('(');const arity=this.constructorArity(),args=[];if(!this.eat(')')){do{demand(args.length<8,'argument limit');args.push(this.constructorOperand(o,args,arity))}while(this.eat(','));this.need(')')}const c=o.ctors.find(c=>c.formals.length===args.length&&c.formals.every((x,i)=>x.type===args[i].type));demand(c,'constructor identity');code=c.id+'('+args.map(a=>a.code).join(',')+')'}
+      this.need('(');const arity=this.constructorArity(),args=[];if(!this.eat(')')){do{demand(args.length<8,'argument limit');args.push(this.constructorOperand(o,args,arity))}while(this.eat(','));this.need(')')}const c=this.resolveCall(o,'constructor',args);code=c.id+'('+args.map(a=>a.code).join(',')+')'}
     return {type,code};
   }
   reassign(){
@@ -440,7 +499,14 @@ class Reader{
     // Never mutate the existing row or install another binding's array.
     return target.code+'='+rhs.code+';';
   }
-  invoke(){const n=this.name(),v=this.values.get(n);demand(v?.mut,'immutable receiver');this.need('.');const name=this.name(),m=this.owners.get(v.type).methods.get(name);demand(m?.mut,'mutable method');this.need('(');const args=[];if(!this.eat(')')){do{demand(args.length<m.formals.length,'mutation arity');const a=this.expr(null);demand(a.type===m.formals[args.length].type,'mutation type');args.push(a.code)}while(this.eat(','));this.need(')')}demand(args.length===m.formals.length,'mutation arity');this.need(';');return m.id+'('+[v.code,...args].join(',')+');'}
+  invoke(){
+    const n=this.name(),v=this.values.get(n);
+    demand(v?.mut,'immutable receiver');this.need('.');
+    const name=this.name();this.need('(');
+    const args=this.methodArgs(0),m=this.resolveCall(this.owners.get(v.type),name,args);
+    demand(m.mut,'mutable method');this.need(';');
+    return m.id+'('+[v.code,...args.map(a=>a.code)].join(',')+');';
+  }
   finish(){
     this.declarations();
     demand(this.owners.size,'owner required');this.eat('pub');this.need('fnc');this.need('main');this.need('(');this.need(')');demand(this.eat('->')||this.eat(':'),'main result');this.need('int');this.need('{');const statements=[];
@@ -451,4 +517,8 @@ class Reader{
       ...this.code,'export function main(){'+statements.join('')+'return '+e.code+';}'].join('\n')+'\n';
   }
 }
-export function compileAttachedStruct(source,{constructorDelegation=false}={}){return new Reader(source,constructorDelegation===true).finish()}
+export function compileAttachedStruct(source,{constructorDelegation=false,omissionDefaults=false}={}){
+  const reader=new Reader(source,constructorDelegation===true);
+  reader.omission=omissionDefaults===true;
+  return reader.finish();
+}
