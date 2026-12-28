@@ -231,3 +231,38 @@ test('direct shape preserves boolean fields and skips trapping constructor arith
   assert.equal(await run(compileAttachedStruct(source)),42n);
   await assert.rejects(run(compileAttachedStruct(source.replace('{9223372036854775807,false}','(9223372036854775807,false)'))),/E_OVERFLOW/);
 });
+
+test('optional on headers share attached lowering across declaration orders',async()=>{
+  const body='{ self.foo = x + 1; self.bar = true; }';
+  const fields='int foo; bool bar;';
+  const main='pub fnc main():int { const Abcd a = Abcd::make(40); const Abcd b = Abcd::make{1,false}; return a.read()+b.foo; }';
+  const baseline=compileAttachedStruct('define struct Abcd { '+fields+' } with { constructor(int x) '+body+' mtd read():int {return self.foo;} } '+main);
+  for(const shape of ['as '+fields+' end','{ '+fields+' }'])
+    for(const visibility of ['','pub '])
+      for(const withToken of ['','with '])
+        for(const forward of [true,false]){
+          const owner='define struct Abcd '+shape;
+          const ctor='define '+visibility+'constructor on Abcd '+withToken+'(int x) '+body;
+          const src=(forward?ctor+' '+owner:owner+' '+ctor)+' define mtd on Abcd read():int {return self.foo;} '+main;
+          const code=compileAttachedStruct(src);
+          assert.equal(code,baseline);
+          assert.equal(await run(code),42n);
+        }
+});
+test('on is contextual, signatures are shared and invalid attachments fail',async()=>{
+  const shape='define struct Box as int on; end ';
+  const ctor='define constructor on Box with () { self.on=42; } ';
+  const main='fnc main():int { const Box x=Box::make(); return x.on; }';
+  assert.equal(await run(compileAttachedStruct(shape+ctor+main)),42n);
+  for(const bad of [ctor.replace('Box','Missing'),ctor.replace('on Box','Box'),ctor.replace('with','with with'),ctor.replace('self.on=42;',''),ctor+ctor.replace('with',''), 'with {constructor(){self.on=1;}} '+ctor])
+    assert.throws(()=>compileAttachedStruct(shape+bad+main),/E_ATTACHED_STRUCT/);
+});
+test('owner header and on header use the same overload set',async()=>{
+  const prefix='define struct A as int x; end ';
+  const main='fnc main():int { let a=A::make(42); return a.x; }';
+  for(const header of ['constructor (A)(int x)','pub constructor (A) (int x): self']){
+    const src=prefix+header+' { self.x=x; } ';
+    assert.equal(await run(compileAttachedStruct(src+main)),42n);
+    assert.throws(()=>compileAttachedStruct(src+'define constructor on A(int y){self.x=y;} '+main),/duplicate constructor/);
+  }
+});
