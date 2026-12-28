@@ -5,19 +5,20 @@ import {bindBundle,refineInferred} from './parametric-bundle.mjs';
 const fail=message=>{throw new Error('E_ATTACHED_STRUCT: '+message)};
 const demand=(v,m)=>{if(!v)fail(m)};
 const MIN=-(1n<<63n),MAX=(1n<<63n)-1n;
-const reserved=new Set('define struct type with constructor mtd mut int bool void let val return self pub fnc main true false copy new actor class task await suspends import export use namespace module if else while for defer recover unsafe take share borrow move destroy free alloc ref deref unref'.split(' '));
+const reserved=new Set('define struct type with constructor mtd mut int bool void const let val return self pub fnc main true false copy new actor class task await suspends import export use namespace module if else while for defer recover unsafe take share borrow move destroy free alloc ref deref unref'.split(' '));
 function tokens(source){
   demand(typeof source==='string'&&source.length<=65536,'source limit');
   demand(new TextEncoder().encode(source).length<=65536,'byte limit');
   demand(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(source),'unsupported source controls');
-  const out=[];let i=0;
+  const out=[];out.lineBreaks=new Set();let i=0,lastEnd=0;
   while(i<source.length){
     const rest=source.slice(i);let m;
     if((m=/^[ \t\r\n]+/.exec(rest))){i+=m[0].length;continue}
     if(rest.startsWith('//')){i+=2;while(i<source.length&&!/[\r\n]/.test(source[i]))i++;continue}
     if(rest.startsWith('/*')){i+=2;let d=1;while(i<source.length&&d){if(source.startsWith('/*',i)){demand(++d<=64,'comment depth');i+=2}else if(source.startsWith('*/',i)){d--;i+=2}else i++}demand(!d,'unterminated comment');continue}
     m=/^(?:copy!(?=[ \t\r\n])|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|::|->|<-|&&|\|\||==|!=|<=|>=|[{}\[\]().,;:=+*\-<>•])/.exec(rest);
-    demand(m,'unsupported token at '+i);demand(m[0].length<=128,'token length');out.push(m[0]);i+=m[0].length;
+    demand(m,'unsupported token at '+i);demand(m[0].length<=128,'token length');if(/[\r\n]/.test(source.slice(lastEnd,i)))out.lineBreaks.add(out.length);
+    out.push(m[0]);i+=m[0].length;lastEnd=i;
     demand(out.length<=8192,'token budget');
   }
   return out;
@@ -51,7 +52,7 @@ class Reader{
     let name;if(this.eat('define')){this.need('struct');name=this.name()}else{this.need('type');name=this.name();this.need('=');this.need('struct')}
     demand(!this.owners.has(name)&&this.owners.size<16,'duplicate owner/limit');
     const o={name,index:this.owners.size,fields:[],leaves:[],ctors:[],methods:new Map()};this.need('{');
-    while(!this.eat('}')){const type=this.type(),field=this.name();this.need(';');demand(!o.fields.some(f=>f.name===field),'duplicate field');o.fields.push({name:field,type});for(const l of this.leaves(type))o.leaves.push({path:field+(l.path?'.'+l.path:''),type:l.type});demand(o.leaves.length<=8,'leaf limit')}
+    while(!this.eat('}')){const type=this.type(),field=this.name();if(!this.eat(';'))demand(this.t.lineBreaks.has(this.i),'expected field terminator');demand(!o.fields.some(f=>f.name===field),'duplicate field');o.fields.push({name:field,type});for(const l of this.leaves(type))o.leaves.push({path:field+(l.path?'.'+l.path:''),type:l.type});demand(o.leaves.length<=8,'leaf limit')}
     demand(o.fields.length,'empty struct');
     do{this.need('with');if(this.eat('{')){demand(this.peek()!=='}','empty attachment');while(!this.eat('}'))this.member(o)}else this.member(o)}while(this.peek()==='with');
     demand(o.ctors.length,'constructor required');this.resolveDelegates(o);this.owners.set(name,o);
@@ -142,7 +143,7 @@ class Reader{
       demand((initialized&bit)===0,'duplicate constructor initialization');
       this.need('=');
       const value=this.expr({...env,initialized});
-      this.need(';');
+      if(this.peek()!=='}'||!this.t.lineBreaks.has(this.i))this.need(';');
       demand(value.type===o.fields[slot].type,'constructor field type');
       body.push('_self['+slot+']='+value.code+';');
       initialized|=bit;
@@ -318,14 +319,38 @@ class Reader{
   }
   mutateArray(){const a=this.array;this.need(a.name);const row=this.fixedIndex(a.size);this.need('.');const field=a.fields.indexOf(this.path());demand(field>=0,'unknown array field');this.need('+');this.need('=');const delta=this.expr(null);demand(delta.type==='int','array mutation type');this.need(';');const cell=a.id+'['+this.arrayOffset(field,row)+']';return cell+'=_checked('+cell+'+('+delta.code+'));'}
   bind(){
-    if(this.t[this.i+2]===':'&&this.t[this.i+3]==='Array')return this.bindArray();
-    const rebind=!this.eat('val');if(rebind)this.need('let');const mut=this.eat('mut');let name=this.name(),annotation=null;if(this.eat(':')){annotation=this.type();demand(this.owners.has(annotation),'expected nominal value type')}else if(this.owners.has(name)){annotation=name;name=this.name()}
+    if(this.peek()!=='const'&&this.t[this.i+2]===':'&&this.t[this.i+3]==='Array')return this.bindArray();
+    const rebind=!this.eat('const')&&!this.eat('val');
+    if(rebind)this.need('let');
+    const mut=this.eat('mut');
+    let name=this.name(),annotation=null;if(this.eat(':')){annotation=this.type();demand(this.owners.has(annotation),'expected nominal value type')}else if(this.owners.has(name)){annotation=name;name=this.name()}
     demand(!this.values.has(name)&&!this.owners.has(name)&&name!==this.seed?.name&&name!==this.capture?.name&&name!==this.array?.name&&this.values.size<64,'binding identity/limit');this.need('=');const rhs=this.bindingValue(annotation);
     demand(!annotation||annotation===rhs.type,'binding nominal identity');this.need(';');
     const id='_v'+this.values.size;this.values.set(name,{type:rhs.type,code:id,mut,rebind});
     return (rebind?'let ':'const ')+id+'='+rhs.code+';'
   }
-  // Shared value construction and copy semantics for declaration and replacement.
+  // Only qualified positional braces select direct field initialization.
+  shapeValue(o,depth=0){
+    demand(depth<16,'shape nesting limit');
+    this.need('{');
+    const slots=[];
+    for(const [index,field] of o.fields.entries()){
+      if(index)this.need(',');
+      const value=this.t[this.i+1]==='::'&&this.t[this.i+2]==='make'&&this.t[this.i+3]==='{'
+        ?this.nestedShape(depth+1):this.operand();
+      demand(value.type===field.type,'shape field type mismatch');
+      // Flatten a fresh snapshot, evaluating each operand exactly once.
+      slots.push(scalar(field.type)?value.code:'...('+value.code+')');
+    }
+    this.need('}');
+    return val(o.name,'['+slots.join(',')+']');
+  }
+  nestedShape(depth){
+    const owner=this.owners.get(this.name());
+    demand(owner,'unknown shape owner');
+    this.need('::');this.need('make');
+    return this.shapeValue(owner,depth);
+  }
   bindingValue(annotation){
     const copy=this.eat('copy!');let type,code;
     // Contextual make before an explicit nominal owner and parenthesized arguments.
@@ -339,11 +364,12 @@ class Reader{
     }
     else if(!explicitMake&&prior&&this.t[this.i+1]!=='.'){this.i++;type=prior.type;code=prior.code+'.slice()'}
     else{demand(!copy,'copy operand');if(explicitMake)this.need('make');type=this.name();const o=this.owners.get(type);demand(o,'unknown owner');
-      // S::make uses the same nominal constructor set as make S.
+      // Parentheses continue through normal overload resolution.
       if(this.eat('::')){
         demand(!explicitMake,'cannot combine prefix and qualified construction');
         demand(this.peek()!=='new','::new requires an identity class');
         this.need('make');
+        if(this.peek()==='{')return this.shapeValue(o);
       }
       this.need('(');const arity=this.constructorArity(),args=[];if(!this.eat(')')){do{demand(args.length<8,'argument limit');args.push(this.constructorOperand(o,args,arity))}while(this.eat(','));this.need(')')}const c=o.ctors.find(c=>c.formals.length===args.length&&c.formals.every((x,i)=>x.type===args[i].type));demand(c,'constructor identity');code=c.id+'('+args.map(a=>a.code).join(',')+')'}
     return {type,code};
@@ -360,7 +386,7 @@ class Reader{
   invoke(){const n=this.name(),v=this.values.get(n);demand(v?.mut,'immutable receiver');this.need('.');const name=this.name(),m=this.owners.get(v.type).methods.get(name);demand(m?.mut,'mutable method');this.need('(');const args=[];if(!this.eat(')')){do{demand(args.length<m.formals.length,'mutation arity');const a=this.expr(null);demand(a.type===m.formals[args.length].type,'mutation type');args.push(a.code)}while(this.eat(','));this.need(')')}demand(args.length===m.formals.length,'mutation arity');this.need(';');return m.id+'('+[v.code,...args].join(',')+');'}
   finish(){
     while(['define','type'].includes(this.peek())){if(this.peek()==='type'&&this.t[this.i+2]==='='&&this.t[this.i+3]==='<')this.seedBundle();else{demand(!this.seed,'nominal declarations must precede seed');this.decl()}}demand(this.owners.size,'owner required');this.eat('pub');this.need('fnc');this.need('main');this.need('(');this.need(')');demand(this.eat('->')||this.eat(':'),'main result');this.need('int');this.need('{');const statements=[];
-    while(this.peek()!=='return'){demand(statements.length<128,'statement limit');statements.push((this.peek()==='let'||this.peek()==='val')?this.bind():this.array&&this.peek()===this.array.name?this.mutateArray():this.t[this.i+1]==='='?this.reassign():this.invoke())}
+    while(this.peek()!=='return'){demand(statements.length<128,'statement limit');statements.push((this.peek()==='let'||this.peek()==='val'||this.peek()==='const')?this.bind():this.array&&this.peek()===this.array.name?this.mutateArray():this.t[this.i+1]==='='?this.reassign():this.invoke())}
     this.need('return');const e=this.expr(null);demand(e.type==='int','main result type');this.need(';');this.need('}');demand(this.i===this.t.length,'trailing source');
     return ['// Checked attached struct ESM v1; flattened private scalar values.',
       'function _checked(v){if(v<-(1n<<63n)||v>(1n<<63n)-1n)throw new RangeError("E_OVERFLOW");return v;}',
