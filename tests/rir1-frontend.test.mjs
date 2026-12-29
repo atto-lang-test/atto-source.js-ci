@@ -44,3 +44,34 @@ test('deny lossy updates, unchecked assumptions and nonlocal effects',()=>{
                     source+' trailing'])
     assert.throws(()=>extract_rir1(bad));
 });
+
+test('signed literals preserve their bits without suppressing initialization traps',()=>{
+  const high=1n<<63n;
+  for(const signed of [-high,-high+1n,-1n,0n,1n,high-1n]) {
+    const program=source.replace('a = 7;', 'a = '+signed+';');
+    const {initial}=extract_rir1(program);
+    assert.equal(BigInt.asIntN(64,initial[0]),signed);
+  }
+  for(const expr of ['-(-9223372036854775808)','-(1 + 2)','-(-1)']) {
+    const program=source.replace('a = 7;', 'a = '+expr+';');
+    assert.doesNotThrow(()=>transpile_to_worker(program));
+    assert.throws(()=>extract_rir1(program),{code:'E_RIR1_UNSUPPORTED'});
+  }
+});
+
+test('ordered operand slots and result slots survive extraction',()=>{
+  const slots='abcd';
+  const prefix=source.slice(0,source.indexOf('a ^^= b;'));
+  for(const [i,a] of [...slots].entries()) for(const [j,b] of [...slots].entries()) {
+    for(const update of [a+' ^^= '+b,a+' = '+a+' ^^ '+b]) {
+      const program=prefix+update+'; return '+a+'; }';
+      if(i===j) {
+        assert.throws(()=>extract_rir1(program),{code:'E_RIR1_UNSUPPORTED'});
+        continue;
+      }
+      const {rir,resultSlot}=extract_rir1(program);
+      assert.equal(rir,'RIR1\nx'+i+j+'\n');
+      assert.equal(resultSlot,i);
+    }
+  }
+});

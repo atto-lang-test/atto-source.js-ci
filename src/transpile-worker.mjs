@@ -451,9 +451,15 @@ function compile_worker(source, extract) {
     if (next_slot!==4 || preludes.length<5 || preludes.length>260 ||
         ast.kind!=='local' || ast.type!=='int') reject();
     const initial=preludes.slice(0,4).map((step,i)=>{
-      if (step.kind!=='bind' || step.slot!==i || step.init.type!=='int' ||
-          typeof step.init.value!=='bigint') reject();
-      return BigInt.asUintN(64,step.init.value);
+      if (step.kind!=='bind' || step.slot!==i || step.init.type!=='int') reject();
+      // The parser folds INT_MIN but keeps other negative literals as neg.
+      // Check signed range before bit projection, including -(INT_MIN).
+      const neg=step.init.op==='neg';
+      const literal=neg ? step.init.arg : step.init;
+      if (!Object.hasOwn(literal,'value') || typeof literal.value!=='bigint') reject();
+      const signed=neg ? -literal.value : literal.value;
+      if (signed<INT_MIN || signed>INT_MAX) reject();
+      return BigInt.asUintN(64,signed);
     });
     const rows=preludes.slice(4).map(({kind,slot,value})=>{
       if (kind!=='set' || value.op!=='^^' || value.type!=='int' ||
