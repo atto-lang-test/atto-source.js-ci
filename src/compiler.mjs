@@ -1987,7 +1987,7 @@ export function inspectActorLifecycle(source) {
 
 /** Opt-in trusted-host profile. No native code runs at compile time.
  * Never feed this artifact into the untrusted scalar module loader. */
-export function compileNativeMain(source, policy) {
+export function lowerNativeMain(source, policy) {
   if (policy?.profile !== 'regular') throw new CompileError('E_NATIVE_DENIED');
   const {tokens, ownershipBang} = lex(source);
   let index = 0;
@@ -2030,15 +2030,22 @@ export function compileNativeMain(source, policy) {
   take(',');
   const b = scalar();
   for (const token of [')',';','}','<eof>']) take(token);
-  function authorize() {
-    if (policy.profile !== 'regular' || policy.package !== pkg ||
-        policy.symbol !== symbol || policy.signature !== 'i64,i64->i64')
-      throw new CompileError('E_NATIVE_DENIED');
-  }
-  authorize();
+  const plan = Object.freeze({package:pkg, symbol, signature:'i64,i64->i64', a, b});
+  authorizeNativeMain(policy, plan);
+  return plan;
+}
+
+function authorizeNativeMain(policy, plan) {
+  if (policy?.profile !== 'regular' || policy.package !== plan.package ||
+      policy.symbol !== plan.symbol || policy.signature !== plan.signature)
+    throw new CompileError('E_NATIVE_DENIED');
+}
+
+export function compileNativeMain(source, policy) {
+  const plan = lowerNativeMain(source, policy);
   return Object.freeze({async main() {
-    authorize();
-    const result = await policy.invoke(pkg, symbol, a, b);
+    authorizeNativeMain(policy, plan);
+    const result = await policy.invoke(plan.package, plan.symbol, plan.a, plan.b);
     if (typeof result !== 'bigint' || BigInt.asIntN(64,result) !== result)
       throw new RangeError('E_NATIVE_RESULT');
     return result;

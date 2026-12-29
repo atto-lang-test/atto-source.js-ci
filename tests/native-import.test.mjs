@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {compileNativeMain,compileUntrusted,compile} from '../src/compiler.mjs';
+import {lowerNativeMain,compileNativeMain,compileUntrusted,compile} from '../src/compiler.mjs';
 import {compileNativeNodeMain} from '../src/native-host.node.mjs';
 
 const source = 'import m from "native:math"; pub fnc main(): int { return m.maximum(-2, 42); }';
@@ -68,4 +68,12 @@ test('bounded helper output, cancellation, timeout and admission', {skip:process
   await assert.rejects(compile().main(),/E_NATIVE_OUTPUT_LIMIT/);
   script('echo private-detail >&2; exit 6');
   await assert.rejects(compile().main(),{message:'E_NATIVE_EXIT 6'});
+});
+
+test('AOT lowering needs a grant, preserves i64 and never invokes the host', () => {
+  const plan = lowerNativeMain(source,{...grant,invoke(){assert.fail('host invoked');}});
+  assert.ok(Object.isFrozen(plan));
+  assert.deepEqual(plan,{package:'math',symbol:'maximum',signature:'i64,i64->i64',a:-2n,b:42n});
+  assert.throws(()=>lowerNativeMain(source,{...grant,profile:'tenant'}), /E_NATIVE_DENIED/);
+  assert.throws(()=>lowerNativeMain(source,{...grant,symbol:'other'}), /E_NATIVE_DENIED/);
 });

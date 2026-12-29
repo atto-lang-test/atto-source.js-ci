@@ -36,3 +36,8 @@ and stderr are bounded to 4096 bytes. Errors omit raw host paths and stderr.
 Run node tests/native-cancel-linux.mjs /absolute/path/to/atto-package to
 exercise project cancellation against the actual package launcher with a
 controlled long-running helper. The test verifies the helper PID disappears.
+
+The opt-in lowerNativeMain(source, policy) entry point returns a frozen scalar
+call description with package, symbol, signature and two BigInt operands. It
+does not load code or retain the policy. Treat it as data. AOT execution
+must independently reauthorize the package, symbol, signature and image.
