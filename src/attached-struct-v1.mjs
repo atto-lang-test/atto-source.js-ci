@@ -16,7 +16,7 @@ function tokens(source){
     if((m=/^[ \t\r\n]+/.exec(rest))){i+=m[0].length;continue}
     if(rest.startsWith('//')){i+=2;while(i<source.length&&!/[\r\n]/.test(source[i]))i++;continue}
     if(rest.startsWith('/*')){i+=2;let d=1;while(i<source.length&&d){if(source.startsWith('/*',i)){demand(++d<=64,'comment depth');i+=2}else if(source.startsWith('*/',i)){d--;i+=2}else i++}demand(!d,'unterminated comment');continue}
-    m=/^(?:copy!(?=[ \t\r\n])|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|\?\?=|\?|::|->|<-|&&|\|\||==|!=|<=|>=|[{}\[\]().,;:=+*\-<>•])/.exec(rest);
+    m=/^(?:copy!(?=[ \t\r\n])|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|\?\?=|\?=|\?\?|\?|::|->|<-|&&|\|\||==|!=|<=|>=|[{}\[\]().,;:=+*\-<>•])/.exec(rest);
     demand(m,'unsupported token at '+i);demand(m[0].length<=128,'token length');if(/[\r\n]/.test(source.slice(lastEnd,i)))out.lineBreaks.add(out.length);
     out.push(m[0]);i+=m[0].length;lastEnd=i;
     demand(out.length<=8192,'token budget');
@@ -24,6 +24,9 @@ function tokens(source){
   return out;
 }
 const scalar=t=>t==='int'||t==='bool';
+// Null is disjoint from both scalar representations (BigInt and Boolean).
+const option=t=>t==='int?'||t==='bool?';
+const accepts=(p,a)=>!!p&&(a.hole?!!p.fallback:a.type===p.type||(a.type==='?none'&&option(p.type)));
 const val=(type,code)=>({type,code});
 const prec=new Map([['||',1],['&&',2],['==',3],['!=',3],['<',4],['<=',4],['>',4],['>=',4],['+',5],['-',5],['*',6]]);
 // Independent linear checker for compiler-owned functional graph certificates.
@@ -46,25 +49,54 @@ class Reader{
   name(){const s=this.peek();demand(typeof s==='string'&&/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)&&!reserved.has(s),'identifier');this.i++;return s}
   type(){for(const t of ['int','bool'])if(this.eat(t))return t;const n=this.name();demand(this.owners.has(n),'unknown/recursive nominal type');return n}
   leaves(t){return scalar(t)?[{path:'',type:t}]:this.owners.get(t).leaves}
+  formalType(){
+    if(this.omission&&this.peek()==='Option'&&this.t[this.i+1]==='<'){
+      this.i+=2;
+      const inner=this.type();this.need('>');
+      demand(scalar(inner),'scalar Option required');
+      return inner+'?';
+    }
+    const t=this.type();
+    if(!this.omission||!this.eat('?'))return t;
+    demand(scalar(t),'scalar Option required');
+    return t+'?';
+  }
+  literalDefault(type){
+    if(option(type)&&this.eat('None'))return val(type,'null');
+    const wrap=option(type)&&this.eat('Some');
+    if(wrap)this.need('(');
+    const token=this.peek();
+    demand(token==='-'?/^[0-9]+$/.test(this.t[this.i+1]):/^(true|false|[0-9]+)$/.test(token),'literal default required');
+    const value=this.atom(null,0);
+    if(wrap)this.need(')');
+    demand(value.type===(option(type)?type.slice(0,-1):type),'default type mismatch');
+    return val(type,value.code);
+  }
   formals(){
     this.need('(');
     const f=[];
     if(this.eat(')'))return f;
     do{
-      const type=this.type(),name=this.name();
-      demand(!f.some(x=>x.name===name)&&!this.owners.has(name),'duplicate formal');
-      let fallback;
-      if(this.eat('?')){
-        demand(this.omission&&scalar(type),'scalar omission profile required');
-        this.need('??=');
-        const negative=this.eat('-');
-        demand(negative?/^[0-9]+$/.test(this.peek()):/^(true|false|[0-9]+)$/.test(this.peek()),'literal default required');
-        if(negative)this.i--;
-        fallback=this.atom(null,0);
-        demand(fallback.type===type,'default type mismatch');
+      const named=this.omission&&(this.t[this.i+1]===':'||(this.t[this.i+1]==='?'&&this.t[this.i+2]===':'));
+      let type,name,omittable;
+      if(named){
+        name=this.name();omittable=this.eat('?');this.need(':');type=this.formalType();
+      }else{
+        type=this.formalType();name=this.name();omittable=this.eat('?');
       }
-      f.push({type,name,fallback});
-      demand(f.reduce((n,x)=>n+this.leaves(x.type).length,0)<=8,'formal budget');
+      demand(!f.some(x=>x.name===name)&&!this.owners.has(name),'duplicate formal');
+      let fallback,none;
+      if(this.eat('?=')||this.eat('??')){
+        demand(option(type),'None default requires Option');
+        none=this.literalDefault(type);
+      }
+      if(omittable){
+        demand(this.omission&&(scalar(type)||option(type)),'scalar omission profile required');
+        if(this.eat('??='))fallback=this.literalDefault(type);
+        else { demand(option(type),'omission default required');fallback=val(type,'null'); }
+      }
+      f.push({type,name,fallback,none});
+      demand(f.reduce((n,x)=>n+(option(x.type)?1:this.leaves(x.type).length),0)<=8,'formal budget');
     }while(this.eat(','));
     this.need(')');
     return f;
@@ -93,9 +125,9 @@ class Reader{
   }
   resolveCall(owner,name,args,missing=name==='constructor'?'constructor identity':'method identity'){
     let node=owner.calls.get(name);
-    if(args.some(a=>a.label!==undefined)){
+    if(args.some(a=>a.label!==undefined||a.type==='?none'||a.hole)){
       demand(node,missing);
-      demand(node.aligned,'inconsistent labels');
+      if(args.some(a=>a.label!==undefined))demand(node.aligned,'inconsistent labels');
       const slots=[];
       args.forEach((arg,i)=>{
         const j=arg.label===undefined?i:node.labels.get(arg.label);
@@ -103,16 +135,16 @@ class Reader{
         demand(slots[j]===undefined,'duplicate argument');
         slots[j]=arg;
       });
-      const typed=node.members.filter(c=>slots.every((a,i)=>c.formals[i]?.type===a.type));
+      const typed=node.members.filter(c=>slots.every((a,i)=>accepts(c.formals[i],a)));
       demand(typed.length,'argument type');
       const viable=typed.filter(c=>c.formals.every((p,i)=>slots[i]||p.fallback));
       demand(viable.length,'missing argument');
-      const full=viable.filter(c=>c.formals.length===args.length);
+      const full=viable.filter(c=>c.formals.length===args.length&&!args.some(a=>a.hole));
       const choices=full.length?full:viable;
       demand(choices.length===1,'ambiguous overload '+name);
       const target=choices[0];
-      args.source=args.slice();
-      args.splice(0,args.length,...target.formals.map((p,i)=>slots[i]??p.fallback));
+      args.source=args.filter(a=>!a.hole);
+      args.splice(0,args.length,...target.formals.map((p,i)=>slots[i]&&!slots[i].hole?slots[i]:p.fallback));
       return target;
     }
     for(const arg of args)node=node?.next.get(arg.type);
@@ -123,7 +155,7 @@ class Reader{
     for(const formal of target.formals.slice(args.length))args.push(formal.fallback);
     return target;
   }
-  callArgs(operand){
+  callArgs(operand,scope=this.values){
     const args=[];
     let named=false;
     if(!this.eat(')')){
@@ -134,6 +166,9 @@ class Reader{
           demand(this.omission,'named arguments require omission profile');
           label=this.name();this.i++;named=true;
         }else demand(!named,'positional after named');
+        if(this.omission&&!scope.has(this.peek())&&['omit','_'].includes(this.peek())&&[',',')'].includes(this.t[this.i+1])){
+          demand(!named,'named omission payload');this.i++;args.push({hole:true});continue;
+        }
         const value=operand(args,label);
         args.push(label===undefined?value:{...value,label});
       }while(this.eat(','));
@@ -144,7 +179,16 @@ class Reader{
   methodArgs(depth){return this.callArgs(()=>this.expr(null,1,depth))}
   emitCall(target,args,receiver){
     const prefix=receiver===undefined?[]:[receiver];
-    const invoke=values=>target.id+'('+prefix.concat(values).join(',')+')';
+    const invoke=values=>{
+      let omitted=0;
+      const actual=values.map((code,i)=>{
+        const p=target.formals[i];
+        if(args[i]===p.fallback){omitted|=1<<i;return code;}
+        return p.none?'(('+code+')??('+p.none.code+'))':code;
+      });
+      if(target.formals.some(p=>p.observesOmission))actual.push(String(omitted));
+      return target.id+'('+prefix.concat(actual).join(',')+')';
+    };
     if(!args.source)return invoke(args.map(a=>a.code));
     // Stage supplied expressions before permuting slots or applying defaults.
     const names=args.source.map((_,i)=>'_named'+i);
@@ -203,8 +247,8 @@ class Reader{
       if(edge===-1){demand(!c.delegate,'missing delegation edge');continue;}
       const target=o.ctors[edge];
       demand(c.boundDelegate.length===target.formals.length&&target.formals.every((p,j)=>
-        c.boundDelegate[j].type===p.type&&c.boundDelegate[j]===(c.delegate.find((a,k)=>a.label===undefined?k===j:a.label===p.name)??p.fallback)),'delegation signature certificate mismatch');
-      const params=c.formals.map((_,i)=>'_a'+i);
+        accepts(p,c.boundDelegate[j])&&c.boundDelegate[j]===(c.delegate.find((a,k)=>!a.hole&&(a.label===undefined?k===j:a.label===p.name))??p.fallback)),'delegation signature certificate mismatch');
+      const params=c.formals.map((_,i)=>'_a'+i);if(c.formals.some(p=>p.observesOmission))params.push('_omitted');
       this.code.push('function '+c.id+'('+params.join(',')+'){return '+this.emitCall(target,c.boundDelegate)+';}');
     }
   }
@@ -321,18 +365,19 @@ class Reader{
       this.need('{');
       if(this.eat('constructor')){
         demand(this.delegation,'constructor delegation profile disabled');
-        this.need('(');const env={self:null,params:new Map(f.map((p,i)=>[p.name,val(p.type,'_a'+i)]))};
-        const args=this.callArgs(()=>this.expr(env));
+        this.need('(');const env={self:null,params:new Map(f.map((p,i)=>[p.name,{...val(p.type,'_a'+i),formal:p,bit:p.fallback?1<<i:0}]))};
+        const args=this.callArgs(()=>this.expr(env),env.params);
         this.need(';');demand(this.eat('}'),'delegation must be the only executable statement');
         o.ctors.push({formals:f,id:'_c'+o.index+'_'+o.ctors.length,delegate:args});return;
       }
-      if(this.constructorNeedsCheckedBody(f)){
-        demand(o.fields.every(field=>scalar(field.type))&&f.every(p=>scalar(p.type)),'checked constructor requires scalar fields and formals');
+      if(f.some(p=>option(p.type))||this.constructorNeedsCheckedBody(f)){
+        demand(o.fields.every(field=>scalar(field.type))&&f.every(p=>scalar(p.type)||option(p.type)),'checked constructor requires scalar fields and formals');
         const id='_c'+o.index+'_'+o.ctors.length,params=f.map((_,i)=>'_a'+i);
-        const env={self:o,params:new Map(f.map((p,i)=>[p.name,val(p.type,params[i])]))};
+        const env={self:o,params:new Map(f.map((p,i)=>[p.name,{...val(p.type,params[i]),formal:p,bit:p.fallback?1<<i:0}]))};
         const body=this.constructorBranchBody(o,env,0,{statements:0});
         demand(body.initialized===(1<<o.fields.length)-1,'missing initialization');
-        this.code.push('function '+id+'('+params.join(',')+'){const _self=[];'+body.code+'return _self;}');
+        if(f.some(p=>p.observesOmission))params.push('_omitted');
+      this.code.push('function '+id+'('+params.join(',')+'){const _self=[];'+body.code+'return _self;}');
         o.ctors.push({formals:f,id,branch:true});return;
       }
       while(!this.eat('}')){demand(this.peek()!=='constructor','delegation must be first');this.need('self');this.need('.');const field=this.name();this.need('=');const param=this.name();this.need(';');const a=o.fields.find(x=>x.name===field),j=f.findIndex(x=>x.name===param);demand(a&&j>=0&&a.type===f[j].type&&!assign.has(field),'invalid initialization');assign.set(field,j)}
@@ -340,6 +385,7 @@ class Reader{
       const id='_c'+o.index+'_'+o.ctors.length;
       const params=f.map((_,i)=>'_a'+i);
       const slots=[];for(const field of o.fields){const j=assign.get(field.name);if(scalar(field.type))slots.push(params[j]);else for(let k=0;k<this.leaves(field.type).length;k++)slots.push(params[j]+'['+k+']')}
+      if(f.some(p=>p.observesOmission))params.push('_omitted');
       this.code.push('function '+id+'('+params.join(',')+'){return ['+slots.join(',')+'];}');o.ctors.push({formals:f,id,fieldParams:o.fields.map(field=>assign.get(field.name))});return;
     }
     const mut=!kind&&this.eat('mut');if(!kind)this.need('mtd');let name,f,result;
@@ -347,29 +393,46 @@ class Reader{
     else{name=this.name();f=this.formals();demand(this.eat('->')||this.eat(':'),'result marker');result=this.eat('void')?'void':this.type()}
     const key=name+":"+f.map(x=>x.type).join(",");
     demand(!o.methods.has(key),'duplicate method signature');
-    demand(f.every(x=>scalar(x.type)),'method profile');demand(o.leaves.length+f.length<=8,'method frame budget');
-    const env={self:o,params:new Map(f.map((x,i)=>[x.name,val(x.type,'_a'+i)]))};const id='_m'+o.index+'_'+o.methods.size;const params=['_self',...f.map((_,i)=>'_a'+i)];let body=[];
+    demand(f.every(x=>scalar(x.type)||option(x.type)),'method profile');demand(o.leaves.length+f.length<=8,'method frame budget');
+    const env={self:o,params:new Map(f.map((x,i)=>[x.name,{...val(x.type,'_a'+i),formal:x,bit:x.fallback?1<<i:0}]))};const id='_m'+o.index+'_'+o.methods.size;const params=['_self',...f.map((_,i)=>'_a'+i)];let body=[];
     this.need('{');
     if(mut){demand(result==='void','mutable result');while(!this.eat('}')){if(this.eat('return')){this.need(';');this.need('}');break}this.need('self');this.need('.');const path=this.path(),i=o.leaves.findIndex(l=>l.path===path);demand(i>=0,'unknown field');this.need('=');const e=this.expr(env);this.need(';');demand(e.type===o.leaves[i].type,'mutation type');body.push('_self['+i+']='+e.code+';');demand(body.length<=16,'write budget')}demand(body.length,'empty mutable method')}
     else{demand(scalar(result),'readonly profile');this.need('return');const e=this.expr(env);demand(e.type===result,'return type');this.need(';');this.need('}');body.push('return '+e.code+';')}
-    o.methods.set(key,{name,id,mut,result,formals:f});this.code.push('function '+id+'('+params.join(',')+'){'+body.join('')+'}');
+    o.methods.set(key,{name,id,mut,result,formals:f});
+    if(f.some(p=>p.observesOmission))params.push('_omitted');
+    this.code.push('function '+id+'('+params.join(',')+'){'+body.join('')+'}');
   }
   expr(env,min=1,depth=0){
     demand(depth<32&&++this.nodes<=1024,'expression budget');let a=this.atom(env,depth+1),links=0;
-    while((prec.get(this.peek())??0)>=min){demand(++links<=16,'operator chain');const op=this.peek(),p=prec.get(op);this.i++;const b=this.expr(env,p+1,depth+1);demand(a.type===b.type&&scalar(a.type),'operand types');let result;
+    while((prec.get(this.peek())??0)>=min){demand(++links<=16,'operator chain');const op=this.peek(),p=prec.get(op);this.i++;const b=this.expr(env,p+1,depth+1);const optionEq=['==','!='].includes(op)&&((option(a.type)&&(a.type===b.type||b.type==='?none'))||(option(b.type)&&a.type==='?none'));
+      demand(optionEq||(a.type===b.type&&scalar(a.type)),'operand types');let result;
       if(['+','-','*'].includes(op)){demand(a.type==='int','integer operator');result=val('int','_checked(('+a.code+')'+op+'('+b.code+'))')}
       else if(['&&','||'].includes(op)){demand(a.type==='bool','boolean operator');result=val('bool','(('+a.code+')'+op+'('+b.code+'))')}
       else{demand(['==','!='].includes(op)||a.type==='int','comparison type');result=val('bool','(('+a.code+')'+(op==='=='?'===':op==='!='?'!==':op)+'('+b.code+'))')}a=result;
     }return a
   }
   atom(env,depth){
+    const intrinsic=this.omission&&!(env?.params??this.values).has(this.peek());
+    if(intrinsic&&this.eat('None'))return val('?none','null');
+    if(intrinsic&&this.peek()==='Some'&&this.t[this.i+1]==='('){
+      this.i+=2;
+      const inner=this.expr(env,1,depth);this.need(')');
+      demand(scalar(inner.type),'scalar Some payload required');
+      return val(inner.type+'?',inner.code);
+    }
     if(this.eat('(')){const a=this.expr(env,1,depth);this.need(')');return a}
     if(this.eat('-')){if(this.peek()==='9223372036854775808'){this.i++;return val('int','(-9223372036854775808n)')}const a=this.expr(env,7,depth);demand(a.type==='int','negative type');return val('int','_checked(-('+a.code+'))')}
     if(this.eat('true'))return val('bool','true');if(this.eat('false'))return val('bool','false');
     if(/^[0-9]+$/.test(this.peek()??'')){const n=this.peek();this.i++;demand(n.length<=19&&BigInt(n)<=MAX,'integer range');return val('int',BigInt(n).toString()+'n')}
     if(env){
       if(this.eat('self')){demand(env.self,'self unavailable during constructor delegation');this.need('.');const path=this.path(),i=env.self.leaves.findIndex(l=>l.path===path);demand(i>=0,'unknown self leaf');demand(env.initialized===undefined||(env.initialized&(1<<i))!==0,'constructor read before initialization');return val(env.self.leaves[i].type,'_self['+i+']')}
-      const n=this.name();demand(env.params.has(n),'unknown parameter');return env.params.get(n)
+      const n=this.name();demand(env.params.has(n),'unknown parameter');const param=env.params.get(n);
+      if(this.omission&&this.eat('is')){
+        this.need('omitted');demand(param.bit,'required parameter has no omission provenance');
+        param.formal.observesOmission=true;
+        return val('bool','((_omitted&'+param.bit+')!==0)');
+      }
+      return param
     }
     const n=this.name();
     if(this.array&&(n===this.seed.name||n===this.capture.name)){
@@ -423,7 +486,7 @@ class Reader{
   // Count the complete syntactic argument list before contextual inference.
   // Nested delimiters and comments are already tokenized. This scan never
   // parses or evaluates an initializer, and consumes no input.
-  constructorArity(){
+  constructorArity(layout){
     if(this.peek()===')')return 0;
     const stack=[];let count=1,content=false;
     for(let i=this.i;i<this.t.length;i++){
@@ -433,12 +496,13 @@ class Reader{
         if(stack.length){demand(stack.pop()===token,'constructor argument delimiter');continue}
         demand(token===')'&&content,'constructor argument delimiter');return count;
       }
+      if(!stack.length&&!content&&[':', '='].includes(this.t[i+1]))layout.named=true;
       if(token===','&&!stack.length){demand(content&&++count<=8,'constructor argument limit');content=false;continue}
       content=true;
     }
     fail('unterminated constructor arguments');
   }
-  constructorOperand(owner,prior,arity,label){
+  constructorOperand(owner,prior,arity,label,layout){
     if(this.peek()==='new')fail('reference construction cannot initialize an attached value argument');
     if(this.t[this.i+1]==='::'&&this.t[this.i+2]==='make'&&this.t[this.i+3]==='{')
       return this.nestedShape(0);
@@ -454,12 +518,12 @@ class Reader{
       // later argument values or use labels to choose between signatures.
       const viable=family.members.filter(c=>c.formals.length>=arity&&
         c.formals.filter(f=>!f.fallback).length<=arity&&prior.every((a,k)=>
-          c.formals[a.label===undefined?k:family.labels.get(a.label)]?.type===a.type));
+          accepts(c.formals[a.label===undefined?k:family.labels.get(a.label)],a)));
       const expected=new Set(viable.map(c=>c.formals[index]?.type).filter(Boolean));
       if(this.t[this.i+1]==='{')demand(expected.size===1,'ambiguous contextual constructor argument owner');
       return this.makeValue(expected.size===1?[...expected][0]:null);
     }
-    const viable=owner.ctors.filter(c=>c.formals.length>=arity&&c.formals.slice(arity).every(f=>f.fallback)&&c.formals.length>prior.length&&prior.every((a,i)=>a.type===c.formals[i].type));
+    const viable=owner.ctors.filter(c=>c.formals.length>=arity&&(layout.named?c.formals.filter(f=>!f.fallback).length<=arity:c.formals.slice(arity).every(f=>f.fallback))&&c.formals.length>prior.length&&prior.every((a,i)=>accepts(c.formals[i],a)));
     const expected=new Set(viable.map(c=>c.formals[prior.length].type));
     if(this.t[this.i+1]==='{')demand(expected.size===1,'ambiguous or missing contextual constructor argument owner');
     const made=this.makeValue(expected.size===1?[...expected][0]:null);
@@ -553,8 +617,8 @@ class Reader{
         this.need('make');
         if(this.peek()==='{')return this.shapeValue(o);
       }
-      this.need('(');const arity=this.constructorArity();
-      const args=this.callArgs((prior,label)=>this.constructorOperand(o,prior,arity,label));
+      this.need('(');const layout={named:false},arity=this.constructorArity(layout);
+      const args=this.callArgs((prior,label)=>this.constructorOperand(o,prior,arity,label,layout));
       code=this.emitCall(this.resolveCall(o,'constructor',args),args);
     }
     return {type,code};

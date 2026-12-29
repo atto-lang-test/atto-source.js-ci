@@ -410,3 +410,45 @@ test('nontrailing omission cannot consume a required positional slot',async()=>{
   for(const bad of [s.replace('last:1','1'),s.replace('last:1',''),s.replace('tail:1','1'),s.replace('last:1','first:1')])
     assert.throws(()=>compileOverloads(bad),/identity|missing argument/);
 });
+
+test('lexical parameters win over contextual option and omission tokens',async()=>{
+  for(const name of ['omit','_','None']){
+    const src=overloadSource('constructor(int '+name+',bool flag){constructor('+name+');} constructor(int x? ??= 42){self.x=x;} constructor(int? x){self.x=99;}','A::make(7,true)');
+    const code=compileAttachedStruct(src,{constructorDelegation:true,omissionDefaults:true});
+    assert.equal(await run(code),7n);
+  }
+});
+
+test('a later label may skip a default following a contextual positional operand',async()=>{
+  const src=`define struct L {int n;} with {constructor(int n){self.n=n;}}
+    define struct P {L l;int y;} with {constructor(L l,int x? ??= 1,int y){self.l=l;self.y=y;}}
+    fnc main():int {let p=P::make(make {n:2},y:40);return p.l.n+p.y;}`;
+  assert.equal(await run(compileOverloads(src)),42n);
+});
+
+test('option fallback and omission provenance survive forwarding as a supplied value',async()=>{
+  const compile=arg=>compileAttachedStruct(overloadSource(
+    'constructor(bool flag,int? x? ??= None){constructor(x);} constructor(int? x? ?= 7 ??= 8){if(x is omitted){self.x=0;}else{if(x == Some(7)){self.x=42;}else{self.x=1;}}}',
+    'A::make('+arg+')'),{constructorDelegation:true,omissionDefaults:true});
+  assert.equal(await run(compile('true')),42n);
+  assert.equal(await run(compile('true,Some(0)')),1n);
+  assert.equal(await run(compile('')),0n);
+});
+
+test('Option aliases share identity and scalar payloads never lift at call boundaries',async()=>{
+  const defs='constructor(x?: Option<int> ?= 7 ??= None){if(x == None){self.x=1;}else{self.x=42;}}';
+  for(const [args,value] of [['',1n],['None',42n],['x:Some(0)',42n],['_',1n],['omit',1n]])
+    assert.equal(await run(compileOverloads(overloadSource(defs,'A::make('+args+')'))),value);
+  for(const args of ['0','Some(false)','None()','x:omit','Some(None)'])
+    assert.throws(()=>compileOverloads(overloadSource(defs,'A::make('+args+')')),/E_ATTACHED_STRUCT/);
+  for(const bad of ['int x ?= 7','int? x ??= 7','int? x? ??= 1 ?= 7','int? x? ?= 3 ?? 7','int? x? ?= false','int? x? ? = 1'])
+    assert.throws(()=>compileOverloads(overloadSource('constructor('+bad+'){self.x=0;}','A::make()')),/E_ATTACHED_STRUCT/);
+});
+
+test('omission masks are emitted only when observed and use formal slot indices',async()=>{
+  const src=overloadSource('constructor(int x? ??= 5){self.x=x;} mtd probe(int x? ??= 0,bool? y?):bool{return y is omitted;}','A::make()','a.x');
+  assert.doesNotMatch(compileOverloads(src.replace('y is omitted','y == None')),/_omitted/);
+  const witness='constructor(int x? ??= 0,bool? y?){if(y is omitted){self.x=42;}else{self.x=1;}}';
+  for(const [args,n] of [['x:1',42n],['y:None',1n],['_,Some(false)',1n],['1,omit',42n]])
+    assert.equal(await run(compileOverloads(overloadSource(witness,'A::make('+args+')'))),n);
+});
