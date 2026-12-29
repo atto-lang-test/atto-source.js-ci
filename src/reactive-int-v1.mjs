@@ -35,6 +35,23 @@ export function emitReactiveInt(tokens, CompileError) {
     if (!b || !b[access]) fail('missing ' + access + ' capability for ' + key);
     return b;
   }
+  function booleanValue() {
+    if (at('true') || at('false')) return tokens[i++].value;
+    const b = lookup(name(), 'read');
+    if (!b.boolean) fail('expected bool');
+    take('.', 'get', '(', ')');
+    return b.id + '.get()';
+  }
+  function conditional() {
+    take('{', 'if');
+    const condition = booleanValue();
+    take('then', 'return');
+    const yes = expression();
+    take(';', 'fi', 'return');
+    const no = expression();
+    take(';', '}');
+    return '(' + condition + ' ? ' + yes + ' : ' + no + ')';
+  }
   function expression(parameter = null, min = 0, depth = 0) {
     if (depth > 32) fail('expression depth limit');
     let value;
@@ -52,6 +69,7 @@ export function emitReactiveInt(tokens, CompileError) {
       if (key === parameter) value = 'v';
       else {
         const b = lookup(key, 'read');
+        if (b.boolean) fail('expected int');
         take('.');
         const method = name();
         if (method !== 'get' && !(method === 'peek' && b.cell)) fail('invalid read');
@@ -73,11 +91,11 @@ export function emitReactiveInt(tokens, CompileError) {
     take('.');
     if (at('set')) {
       take('set','(');
-      const arg = expression();
+      const arg = b.boolean ? booleanValue() : expression();
       take(')', ';');
       return b.id + '.set(' + arg + ');';
     }
-    if (!allowUpdate || !b.read) fail('expected set');
+    if (!allowUpdate || !b.read || b.boolean) fail('expected set');
     take('update','(','|');
     const param = name();
     take('|','->');
@@ -98,13 +116,16 @@ export function emitReactiveInt(tokens, CompileError) {
     if (bindings.size >= 64) fail('binding limit');
     take('=');
     const id = 'b' + bindings.size;
-    let init, read = false, write = false, cell = false;
+    let init, boolean = false, read = false, write = false, cell = false;
     if (at('Signal') || at('Computed')) {
       cell = at('Signal');
       i++;
-      take('<','int','>','(');
+      take('<');
+      boolean = cell && at('bool');
+      take(boolean ? 'bool' : 'int','>','(');
       if (!cell) take('|','|','->');
-      init = (cell ? 'signal(' : 'computed(() => ') + expression() + ')';
+      const value = boolean ? booleanValue() : (!cell && at('{') ? conditional() : expression());
+      init = (cell ? 'signal(' : 'computed(() => ') + value + ')';
       read = true;
       write = cell;
     } else if (at('Effect')) {
@@ -119,12 +140,13 @@ export function emitReactiveInt(tokens, CompileError) {
       if (!read && !write) fail('expected capability view');
       const b = lookup(source, 'cell');
       if (!b.read || !b.write) fail('cannot upgrade a view');
+      boolean = b.boolean;
       cell = true;
       init = b.id + '.' + tokens[i++].value + '()';
       take('(');
     }
     take(')', ';');
-    bindings.set(key, {id, read, write, cell});
+    bindings.set(key, {id, read, write, cell, boolean});
     code.push('    const ' + id + ' = ' + init + ';');
   }
   take('return');

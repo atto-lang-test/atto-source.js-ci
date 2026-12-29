@@ -144,3 +144,14 @@ test('require pipe-delimited zero-argument computed and effect lambdas', () => {
     }
   }
 });
+
+test('typed switch observes the active arm and preserves a manually written sink', async () => {
+  const guest = await readFile(new URL('fixtures/reactive-switch.atto', import.meta.url), 'utf8');
+  assert.deepEqual(await run(guest), [42n,42n]);
+  const inactive = guest.replace('primary.set(80);','result.set(9); primary.set(80);').replace('fallback.update(|n| -> n + 7);','');
+  assert.deepEqual(await run(inactive), [9n,9n]);
+  assert.deepEqual(await run(guest.replace('writer.set(false);','')), [80n,80n]);
+  for (const [a,b] of [['true','1'], ['false','0'], ['flag.get','primary.get'], ['primary.get','flag.get'], ['flag.get','writer.get'], ['writer.set','flag.set'], ['result.set','enabled.set'], ['result.get','flag.get']]) {
+    assert.throws(() => compile(guest.replace(a,b)), CompileError);
+  }
+});
