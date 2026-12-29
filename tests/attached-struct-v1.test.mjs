@@ -331,3 +331,32 @@ test('indexed selection agrees with exhaustive two-overload filtering',async()=>
     }
   }
 });
+
+test('delegation uses the same exact and omission tiers before cycle checks',async()=>{
+  const build=members=>compileAttachedStruct(overloadSource(members,'A::make()'),{
+    omissionDefaults:true,constructorDelegation:true
+  });
+  const start='constructor(){constructor(40);}';
+  const fallback='constructor(int x,int y? ??= 2){self.x=x+y;}';
+  const full='constructor(int x){self.x=x;}';
+  const other='constructor(int x,bool b? ??= true){self.x=1;}';
+  for(const members of [start+fallback,fallback+start])
+    assert.equal(await run(build(members)),42n);
+  assert.equal(await run(build(start+fallback+other+full)),40n);
+  assert.throws(()=>build(start+fallback+other),/ambiguous overload/);
+  assert.throws(()=>build(start+'constructor(int x,int y? ??= 2){constructor();}'),/delegation cycle/);
+  assert.throws(()=>build('constructor(){self.x=1;} constructor(bool b? ??= true){constructor(1);}'),/unresolved constructor delegation/);
+  assert.throws(()=>build(start+'constructor(int x,int y? ??= 1){constructor(x);}'),/delegation cycle/);
+});
+
+test('nominal shape arguments resolve by owner even for identical layouts',async()=>{
+  const src=`define struct L { int x; } with { constructor(int x){self.x=x+1;} }
+    define struct R { int x; } with { constructor(int x){self.x=x;} }
+    define struct B { L left; R right; } with {
+      constructor(L a,R b){self.left=a;self.right=b;}
+      constructor(R b,L a){self.left=a;self.right=b;}
+    }
+    fnc main():int { const B b=B::make(R::make{2},L::make{40});return b.left.x+b.right.x; }`;
+  assert.equal(await run(compileAttachedStruct(src)),42n);
+  assert.throws(()=>compileAttachedStruct(src.replace('R::make','L::make')),/constructor identity/);
+});

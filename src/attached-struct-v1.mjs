@@ -82,12 +82,12 @@ class Reader{
     demand(!node.exact,'duplicate signature');
     node.exact=member;
   }
-  resolveCall(owner,name,args){
+  resolveCall(owner,name,args,missing=name==='constructor'?'constructor identity':'method identity'){
     let node=owner.calls.get(name);
     for(const arg of args)node=node?.next.get(arg.type);
     const target=node?.exact??node?.omitted;
     demand(target!==null,'ambiguous overload '+name+'('+args.map(a=>a.type).join(',')+')');
-    demand(target,name==='constructor'?'constructor identity':'method identity');
+    demand(target,missing);
     for(const formal of target.formals.slice(args.length))args.push(formal.fallback);
     return target;
   }
@@ -115,17 +115,15 @@ class Reader{
   resolveDelegates(o){
     if(!o.ctors.some(c=>c.delegate))return;
     demand(o.ctors.length<=64,'invalid delegation certificate size');
-    const signatures=new Map();
-    for(let i=0;i<o.ctors.length;i++){
-      const key=o.ctors[i].formals.map(p=>p.type).join(',');
-      demand(!signatures.has(key),'ambiguous constructor signature');
-      signatures.set(key,i);
-    }
+    // Bind the original argument list before adding defaults. Check every
+    // declaration, including unreachable cycles and omission ambiguities.
+    const indices=new Map(o.ctors.map((ctor,i)=>[ctor,i]));
     const edges=o.ctors.map(c=>{
       if(!c.delegate)return -1;
-      const key=c.delegate.map(a=>a.type).join(',');
-      demand(signatures.has(key),'unresolved constructor delegation or ambiguous signature');
-      return signatures.get(key);
+      const args=c.delegate.slice();
+      const selected=this.resolveCall(o,'constructor',args,'unresolved constructor delegation');
+      c.boundDelegate=args;
+      return indices.get(selected);
     });
     // Each vertex enters the active path at most once. Reuse a certified
     // suffix instead of traversing it once per predecessor.
@@ -152,9 +150,10 @@ class Reader{
       const c=o.ctors[i],edge=edges[i];
       if(edge===-1){demand(!c.delegate,'missing delegation edge');continue;}
       const target=o.ctors[edge];
-      demand(c.delegate&&JSON.stringify(c.delegate.map(a=>a.type))===JSON.stringify(target.formals.map(p=>p.type)),'delegation signature certificate mismatch');
+      demand(c.boundDelegate.length===target.formals.length&&target.formals.every((p,j)=>
+        c.boundDelegate[j].type===p.type&&c.boundDelegate[j]===(j<c.delegate.length?c.delegate[j]:p.fallback)),'delegation signature certificate mismatch');
       const params=c.formals.map((_,i)=>'_a'+i);
-      this.code.push('function '+c.id+'('+params.join(',')+'){return '+target.id+'('+c.delegate.map(a=>a.code).join(',')+');}');
+      this.code.push('function '+c.id+'('+params.join(',')+'){return '+target.id+'('+c.boundDelegate.map(a=>a.code).join(',')+');}');
     }
   }
   // Keep the fieldwise fast path only for syntactically direct formal copies.
@@ -255,9 +254,8 @@ class Reader{
     this.i=resume;
     for(const owner of this.owners.values()){
       demand(owner.ctors.length,'constructor required');
-      demand(!owner.ctors.some(c=>c.delegate)||!owner.ctors.some(c=>c.formals.some(f=>f.fallback)),'delegation with omission unsupported');
-      this.resolveDelegates(owner);
       for(const ctor of owner.ctors)this.indexMember(owner,'constructor',ctor);
+      this.resolveDelegates(owner);
       for(const method of owner.methods.values())this.indexMember(owner,method.name,method);
     }
   }
@@ -390,6 +388,8 @@ class Reader{
   }
   constructorOperand(owner,prior,arity){
     if(this.peek()==='new')fail('reference construction cannot initialize an attached value argument');
+    if(this.t[this.i+1]==='::'&&this.t[this.i+2]==='make'&&this.t[this.i+3]==='{')
+      return this.nestedShape(0);
     if(this.peek()!=='make'||(this.t[this.i+1]!=='{'&&this.t[this.i+2]!=='{'))return this.operand();
     // Only context shared by all viable prefix signatures may supply an
     // omitted owner. Later arguments never retroactively guess its identity.
