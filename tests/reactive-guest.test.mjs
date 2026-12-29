@@ -4,16 +4,16 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { compile, CompileError, compileUntrusted, compileToIR } from '../src/compiler.mjs';
-import { signal, effect } from '../src/reactive-state-v1.mjs';
+import { signal, effect, computed, batch, reactive_scope } from '../src/reactive-state-v1.mjs';
 
 const source = await readFile(new URL('fixtures/reactive-main.atto', import.meta.url), 'utf8');
-async function run(input) {
+async function run(input, invoke = main => [main(), main()]) {
   const dir = await mkdtemp(fileURLToPath(new URL('./generated-', import.meta.url)));
   try {
     const path = join(dir, 'guest.mjs');
     await writeFile(path, compile(input));
     const guest = await import(pathToFileURL(path).href);
-    return [guest.main(), guest.main()];
+    return invoke(guest.main);
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
@@ -64,4 +64,73 @@ test('wait predicate cannot mutate a dependency during registration', async () =
   const x = signal(0);
   await assert.rejects(x.wait_until(() => { x.set(1); return true; }), /WRITE_IN_COMPUTED/);
   assert.equal(x.get(), 0);
+});
+
+test('compiled main owns its scheduler inside host batches and effects', async () => {
+  await run(source, main => {
+    const x = signal(0), seen = [];
+    const stop = effect(() => { seen.push([x.get(), main()]); });
+    try {
+      batch(() => {
+        x.set(1);
+        assert.equal(main(), 42n);
+        assert.deepEqual(seen, [[0,42n]]);
+      });
+      assert.deepEqual(seen, [[0,42n],[1,42n]]);
+    } finally { stop(); }
+  });
+});
+
+test('reject oversized and reserved reactive local names', () => {
+  for (const key of ['class','throw','break','main','a'.repeat(129)]) {
+    assert.throws(() => compile(source.replaceAll('count', key)), CompileError);
+  }
+});
+
+test('invalid async predicate rejects once without leaving an unhandled rejection', async () => {
+  const x = signal(0);
+  await assert.rejects(x.wait_until(async () => { throw Error('predicate'); }), TypeError);
+  await new Promise(resolve => setImmediate(resolve));
+});
+
+test('failed pure disposal leaves all registrations owned and active', () => {
+  const x = signal(0), scope = reactive_scope(), seen = [];
+  const off = scope.subscribe(x, v => seen.push(v));
+  const raw = x.subscribe(v => seen.push(v));
+  for (const dispose of [off, raw, scope.dispose]) {
+    assert.throws(() => computed(() => dispose()).get(), { code: 'E_REACTIVE_DISPOSE_IN_COMPUTED' });
+  }
+  x.set(1);
+  scope.dispose();
+  raw();
+  x.set(2);
+  assert.deepEqual(seen, [0,0,1,1]);
+});
+
+test('scope reports both cleanup failure and failure flushing committed writes', () => {
+  const x = signal(0), scope = reactive_scope();
+  const stop = effect(() => { if (x.get()) throw Error('flush'); });
+  scope.effect(() => () => { x.set(1); throw Error('cleanup'); });
+  try {
+    assert.throws(scope.dispose, error => {
+      assert.ok(error instanceof AggregateError);
+      assert.deepEqual(error.errors.map(e => e.message), ['cleanup','flush']);
+      return true;
+    });
+  } finally { stop(); }
+});
+
+test('native profile parity for cutoff, integer spelling and source boundaries', async () => {
+  const cutoff = source.replace('count.update(|n| -> n + 1);', 'result.set(7); writer.set(20);');
+  assert.deepEqual(await run(cutoff), [7n,7n]);
+  assert.deepEqual(await run(source.replace('* 2','* 0').replace('writer.set(20);','result.set(7); writer.set(20);')), [7n,7n]);
+  for (const sep of ['\u0085','\u2028','\u2029']) {
+    const guest = 'pub fnc main():int { const x = Signal<int>(1); // comment' + sep + 'x.set(7);\nreturn x.get(); }';
+    assert.deepEqual(await run(guest), [7n,7n]);
+  }
+  for (const bad of ['1__0','10_', '0'.repeat(64)+'1']) {
+    assert.throws(() => compile(source.replace('10',bad)), CompileError);
+  }
+  assert.throws(() => compile('// hidden\0\n'+source), CompileError);
+  assert.throws(() => compile(source.replaceAll('count','suspends')), CompileError);
 });

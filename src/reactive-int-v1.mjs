@@ -4,12 +4,13 @@ export function emitReactiveInt(tokens, CompileError) {
   let i = 0;
   const bindings = new Map();
   const code = [
-    "import { signal, computed, reactive_scope } from '@atto-lang/source-js/reactive-state-v1';",
+    "import { create_reactive_runtime } from '@atto-lang/source-js/reactive-state-v1';",
     'function checked(x) {',
     '  if (BigInt.asIntN(64,x) !== x) throw new RangeError("E_REACTIVE_OVERFLOW");',
     '  return x;',
     '}',
     'export function main() {',
+    '  const { signal, computed, reactive_scope } = create_reactive_runtime();',
     '  const scope = reactive_scope();',
     '  try {',
   ];
@@ -23,8 +24,8 @@ export function emitReactiveInt(tokens, CompileError) {
   }
   function name() {
     const t = tokens[i];
-    if (t?.kind !== 'id' || !/^[a-z][a-z0-9_]*$/.test(t.value) ||
-        /^(const|let|val|return|pub|fnc|int|if|else|then|end|for|while|true|false|await|self|define|actor|task|match|switch|select|void|bool)$/.test(t.value))
+    if (t?.kind !== 'id' || !/^[a-z][a-z0-9_]{0,127}$/.test(t.value) ||
+        /^(const|let|val|return|pub|fnc|int|if|else|then|end|for|while|true|false|await|self|define|actor|task|match|switch|select|void|bool|main|mut|class|struct|import|from|as|module|namespace|static|try|catch|finally|throw|raise|panic|trap|defer|recover|break|continue|null|new|fi|do|done|loop|unsafe|spawn|rt|susp|suspends)$/.test(t.value))
       fail('expected local identifier');
     i++;
     return t.value;

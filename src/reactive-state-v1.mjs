@@ -28,314 +28,347 @@ export class ReactiveError extends Error {
 }
 
 const MAX_EFFECT_ROUNDS = 100;
-let tracking = null; // node currently collecting dependencies
-let computing = 0; // depth of computed evaluation
-let batchDepth = 0;
-let flushing = false;
-let effectSeq = 0;
-const pending = new Set();
+// Each compiled call owns a scheduler, so a host batch or effect cannot
+// defer guest work until after its scope has already been destroyed.
+export function create_reactive_runtime() {
+  let tracking = null; // node currently collecting dependencies
+  let computing = 0; // depth of computed evaluation
+  let batchDepth = 0;
+  let flushing = false;
+  let effectSeq = 0;
+  const pending = new Set();
 
-function track(node) {
-  if (tracking && !tracking.sources.has(node)) tracking.sources.set(node, node.version);
-}
+  function track(node) {
+    if (tracking && !tracking.sources.has(node)) tracking.sources.set(node, node.version);
+  }
 
-function notify(node) {
-  // Dirtiness can survive a failed refresh. Deduplicate per write, so the
-  // next valid write still reaches every previously failed subscriber.
-  const queue = new Set([node]);
-  for (const current of queue) {
-    for (const obs of current.observers) {
-      if (obs.kind === 'effect') {
-        if (!obs.disposed) pending.add(obs);
-      } else {
-        obs.notified = true;
-        queue.add(obs);
+  function notify(node) {
+    // Dirtiness can survive a failed refresh. Deduplicate per write, so the
+    // next valid write still reaches every previously failed subscriber.
+    const queue = new Set([node]);
+    for (const current of queue) {
+      for (const obs of current.observers) {
+        if (obs.kind === 'effect') {
+          if (!obs.disposed) pending.add(obs);
+        } else {
+          obs.notified = true;
+          queue.add(obs);
+        }
       }
     }
   }
-}
 
-function unsubscribe(node) {
-  for (const src of node.sources.keys()) src.observers.delete(node);
-}
-
-function runTracked(node, fn) {
-  const prevSources = node.sources;
-  node.sources = new Map();
-  const prevTracking = tracking;
-  tracking = node;
-  try {
-    return fn();
-  } catch (error) {
-    // A failed evaluation cannot acknowledge new versions or replace subscriptions.
-    node.sources = prevSources;
-    throw error;
-  } finally {
-    tracking = prevTracking;
-    for (const src of prevSources.keys()) if (!node.sources.has(src)) src.observers.delete(node);
-    if (!node.disposed) for (const src of node.sources.keys()) src.observers.add(node);
+  function unsubscribe(node) {
+    for (const src of node.sources.keys()) src.observers.delete(node);
   }
-}
 
-// True if any source changed since `node` last ran (refreshing computeds first).
-function sourcesChanged(node) {
-  for (const [src, seen] of node.sources) {
-    if (src.kind === 'computed') refresh(src);
-    if (src.version !== seen) return true;
+  function runTracked(node, fn) {
+    const prevSources = node.sources;
+    node.sources = new Map();
+    const prevTracking = tracking;
+    tracking = node;
+    try {
+      return fn();
+    } catch (error) {
+      // A failed evaluation cannot acknowledge new versions or replace subscriptions.
+      node.sources = prevSources;
+      throw error;
+    } finally {
+      tracking = prevTracking;
+      for (const src of prevSources.keys()) if (node.disposed || !node.sources.has(src)) src.observers.delete(node);
+      if (!node.disposed) for (const src of node.sources.keys()) src.observers.add(node);
+    }
   }
-  return false;
-}
 
-function refresh(c) {
-  if (c.evaluating) throw new ReactiveError('E_REACTIVE_CYCLE', 'computed depends on itself');
-  if (c.initialized && !c.notified) return;
-  c.evaluating = true;
-  computing++;
-  try {
-    if (c.initialized && !sourcesChanged(c)) {
+  // True if any source changed since `node` last ran (refreshing computeds first).
+  function sourcesChanged(node) {
+    for (const [src, seen] of node.sources) {
+      if (src.kind === 'computed') refresh(src);
+      if (src.version !== seen) return true;
+    }
+    return false;
+  }
+
+  function refresh(c) {
+    if (c.evaluating) throw new ReactiveError('E_REACTIVE_CYCLE', 'computed depends on itself');
+    if (c.initialized && !c.notified) return;
+    c.evaluating = true;
+    computing++;
+    try {
+      if (c.initialized && !sourcesChanged(c)) {
+        c.notified = false;
+        return;
+      }
+      const next = runTracked(c, c.fn);
+      if (!c.initialized || !Object.is(next, c.value)) {
+        c.value = next;
+        c.version++;
+      }
+      c.initialized = true;
       c.notified = false;
+    } finally {
+      computing--;
+      c.evaluating = false;
+    }
+  }
+
+  function flush() {
+    if (flushing || batchDepth > 0) return;
+    flushing = true;
+    let firstFailure;
+    let failed = false;
+    try {
+      for (let round = 0; pending.size > 0; round++) {
+        if (round >= MAX_EFFECT_ROUNDS) {
+          pending.clear();
+          throw new ReactiveError('E_REACTIVE_EFFECT_LOOP', `effects re-triggered for more than ${MAX_EFFECT_ROUNDS} rounds`);
+        }
+        const batch = [...pending].sort((a, b) => a.seq - b.seq);
+        pending.clear();
+        for (const e of batch) {
+          try {
+            if (!e.disposed && sourcesChanged(e)) runEffect(e);
+          } catch (error) {
+            if (!failed) { firstFailure = error; failed = true; }
+          }
+        }
+      }
+      if (failed) throw firstFailure;
+    } finally {
+      flushing = false;
+    }
+  }
+
+  function runEffect(e) {
+    const cleanup = e.cleanup;
+    e.cleanup = undefined;
+    if (typeof cleanup === 'function') untracked(cleanup);
+    if (e.disposed) return;
+    const nextCleanup = runTracked(e, e.fn);
+    if (e.disposed) {
+      if (typeof nextCleanup === 'function') untracked(nextCleanup);
       return;
     }
-    const next = runTracked(c, c.fn);
-    if (!c.initialized || !Object.is(next, c.value)) {
-      c.value = next;
-      c.version++;
-    }
-    c.initialized = true;
-    c.notified = false;
-  } finally {
-    computing--;
-    c.evaluating = false;
+    e.cleanup = nextCleanup;
+    // Writes during an initial run or a newly tracked read must not be lost.
+    if (sourcesChanged(e)) pending.add(e);
   }
-}
 
-function flush() {
-  if (flushing || batchDepth > 0) return;
-  flushing = true;
-  let firstFailure;
-  let failed = false;
-  try {
-    for (let round = 0; pending.size > 0; round++) {
-      if (round >= MAX_EFFECT_ROUNDS) {
-        pending.clear();
-        throw new ReactiveError('E_REACTIVE_EFFECT_LOOP', `effects re-triggered for more than ${MAX_EFFECT_ROUNDS} rounds`);
-      }
-      const batch = [...pending].sort((a, b) => a.seq - b.seq);
-      pending.clear();
-      for (const e of batch) {
-        try {
-          if (!e.disposed && sourcesChanged(e)) runEffect(e);
-        } catch (error) {
-          if (!failed) { firstFailure = error; failed = true; }
-        }
-      }
-    }
-    if (failed) throw firstFailure;
-  } finally {
-    flushing = false;
-  }
-}
-
-function runEffect(e) {
-  const cleanup = e.cleanup;
-  e.cleanup = undefined;
-  if (typeof cleanup === 'function') untracked(cleanup);
-  if (e.disposed) return;
-  const nextCleanup = runTracked(e, e.fn);
-  if (e.disposed) {
-    if (typeof nextCleanup === 'function') untracked(nextCleanup);
-    return;
-  }
-  e.cleanup = nextCleanup;
-  // Writes during an initial run or a newly tracked read must not be lost.
-  if (sourcesChanged(e)) pending.add(e);
-}
-
-// The views restrict cell operations. Object payloads retain JS identity.
-export function signal(initial) {
-  const node = { kind: 'signal', value: initial, version: 0, observers: new Set() };
-  function get() {
-    track(node);
-    return node.value;
-  }
-  function set(next) {
-    if (computing > 0) throw new ReactiveError('E_REACTIVE_WRITE_IN_COMPUTED', 'computed values must be pure');
-    if (Object.is(next, node.value)) return;
-    if (node.version === Number.MAX_SAFE_INTEGER)
-      throw new ReactiveError('E_REACTIVE_VERSION', 'signal version exhausted');
-    node.value = next;
-    node.version++;
-    notify(node);
-    flush();
-  }
-  const read = Object.freeze({
-    get, peek: () => node.value, version: () => node.version,
-    subscribe(observer) {
-      return effect(() => {
-        const value = get();
-        untracked(() => observer(value));
-      });
-    },
-    wait_until: (predicate, options) => waitUntil(get, predicate, options),
-  });
-  const write = Object.freeze({ set });
-  return Object.freeze({
-    ...read, set, read_only: () => read, write_only: () => write,
-    update(f) {
-      let next;
-      computing++;
-      try { next = f(node.value); }
-      finally { computing--; }
-      set(next);
-    },
-    replace(next) {
-      const previous = node.value;
-      set(next);
-      return previous;
-    },
-  });
-}
-
-// Registration and the first check share one synchronous turn. The initial
-// effect can settle before effect() returns its disposer.
-function waitUntil(get, predicate, { signal: abort } = {}) {
-  return new Promise((resolve, reject) => {
-    let stop;
-    let done = false;
-    const cancel = () => finish(reject, abort.reason);
-    function finish(settle, value) {
-      if (done) return;
-      done = true;
-      abort?.removeEventListener('abort', cancel);
-      stop?.();
-      settle(value);
-    }
-    if (abort?.aborted) return cancel();
-    abort?.addEventListener('abort', cancel, { once: true });
-    try {
-      stop = effect(() => {
-        if (done) return;
-        const value = get();
-        try {
-          let matches;
-          computing++;
-          try { matches = untracked(() => predicate(value)); }
-          finally { computing--; }
-          if (typeof matches !== 'boolean') throw new TypeError('expected synchronous boolean predicate');
-          if (matches) finish(resolve, value);
-        } catch (error) {
-          finish(reject, error);
-        }
-      });
-      if (done) stop();
-    } catch (error) {
-      finish(reject, error);
-    }
-  });
-}
-
-// Own subscriptions and outstanding waits for one component or actor turn owner.
-export function reactive_scope() {
-  const owned = new Set();
-  const controller = new AbortController();
-  function check() {
-    if (controller.signal.aborted) throw new ReactiveError('E_REACTIVE_DISPOSED', 'scope already disposed');
-  }
-  function own(start) {
-    check();
-    const dispose = start();
-    if (controller.signal.aborted) dispose();
-    else owned.add(dispose);
-    return () => { if (owned.delete(dispose)) dispose(); };
-  }
-  return Object.freeze({
-    effect: fn => own(() => effect(fn)),
-    subscribe: (source, fn) => own(() => source.subscribe(fn)),
-    wait_until(source, predicate) {
-      check();
-      return source.wait_until(predicate, { signal: controller.signal });
-    },
-    dispose() {
-      if (controller.signal.aborted) return;
-      const failures = [];
-      batch(() => {
-        controller.abort();
-        for (const dispose of [...owned].reverse()) {
-          if (!owned.delete(dispose)) continue;
-          try { dispose(); } catch (error) { failures.push(error); }
-        }
-      });
-      if (failures.length) throw new AggregateError(failures, 'reactive scope cleanup failed');
-    },
-  });
-}
-
-export function computed(fn) {
-  const node = {
-    kind: 'computed', fn, value: undefined, version: 0, initialized: false,
-    notified: false, evaluating: false, sources: new Map(), observers: new Set(),
-  };
-  return Object.freeze({
-    get() {
-      refresh(node);
+  // The views restrict cell operations. Object payloads retain JS identity.
+  function signal(initial) {
+    const node = { kind: 'signal', value: initial, version: 0, observers: new Set() };
+    function get() {
       track(node);
       return node.value;
-    },
-  });
+    }
+    function set(next) {
+      if (computing > 0) throw new ReactiveError('E_REACTIVE_WRITE_IN_COMPUTED', 'computed values must be pure');
+      if (Object.is(next, node.value)) return;
+      if (node.version === Number.MAX_SAFE_INTEGER)
+        throw new ReactiveError('E_REACTIVE_VERSION', 'signal version exhausted');
+      node.value = next;
+      node.version++;
+      notify(node);
+      flush();
+    }
+    const read = Object.freeze({
+      get, peek: () => node.value, version: () => node.version,
+      subscribe(observer) {
+        return effect(() => {
+          const value = get();
+          untracked(() => observer(value));
+        });
+      },
+      wait_until: (predicate, options) => waitUntil(get, predicate, options),
+    });
+    const write = Object.freeze({ set });
+    return Object.freeze({
+      ...read, set, read_only: () => read, write_only: () => write,
+      update(f) {
+        let next;
+        computing++;
+        try { next = f(node.value); }
+        finally { computing--; }
+        set(next);
+      },
+      replace(next) {
+        const previous = node.value;
+        set(next);
+        return previous;
+      },
+    });
+  }
+
+  // Registration and the first check share one synchronous turn. The initial
+  // effect can settle before effect() returns its disposer.
+  function waitUntil(get, predicate, { signal: abort } = {}) {
+    return new Promise((resolve, reject) => {
+      let stop;
+      let done = false;
+      const cancel = () => finish(reject, abort.reason);
+      function finish(settle, value) {
+        if (done) return;
+        done = true;
+        abort?.removeEventListener('abort', cancel);
+        stop?.();
+        settle(value);
+      }
+      if (abort?.aborted) return cancel();
+      abort?.addEventListener('abort', cancel, { once: true });
+      try {
+        stop = registerEffect(() => {
+          if (done) return;
+          const value = get();
+          try {
+            let matches;
+            computing++;
+            try { matches = untracked(() => predicate(value)); }
+            finally { computing--; }
+            if (typeof matches !== 'boolean') {
+              // An async predicate may already have returned a rejected promise.
+              // Observe it without invoking a user-defined thenable.
+              try { Promise.prototype.then.call(matches, undefined, () => {}); }
+              catch { /* ordinary non-Promise result */ }
+              throw new TypeError('expected synchronous boolean predicate');
+            }
+            if (matches) finish(resolve, value);
+          } catch (error) {
+            finish(reject, error);
+          }
+        }, true);
+        if (done) stop();
+      } catch (error) {
+        finish(reject, error);
+      }
+    });
+  }
+
+  // Own subscriptions and outstanding waits for one component or actor turn owner.
+  function reactive_scope() {
+    const owned = new Set();
+    const controller = new AbortController();
+    function check() {
+      if (controller.signal.aborted) throw new ReactiveError('E_REACTIVE_DISPOSED', 'scope already disposed');
+    }
+    function own(start) {
+      check();
+      const dispose = start();
+      if (controller.signal.aborted) dispose();
+      else owned.add(dispose);
+      return () => {
+        if (!owned.has(dispose)) return;
+        checkDisposal();
+        owned.delete(dispose);
+        dispose();
+      };
+    }
+    return Object.freeze({
+      effect: fn => own(() => effect(fn)),
+      subscribe: (source, fn) => own(() => source.subscribe(fn)),
+      wait_until(source, predicate) {
+        check();
+        return source.wait_until(predicate, { signal: controller.signal });
+      },
+      dispose() {
+        if (controller.signal.aborted) return;
+        checkDisposal();
+        const failures = [];
+        try {
+          batch(() => {
+            controller.abort();
+            for (const dispose of [...owned].reverse()) {
+              if (!owned.delete(dispose)) continue;
+              try { dispose(); } catch (error) { failures.push(error); }
+            }
+          });
+        } catch (error) { failures.push(error); }
+        if (failures.length) throw new AggregateError(failures, 'reactive scope cleanup failed');
+      },
+    });
+  }
+
+  function computed(fn) {
+    const node = {
+      kind: 'computed', fn, value: undefined, version: 0, initialized: false,
+      notified: false, evaluating: false, sources: new Map(), observers: new Set(),
+    };
+    return Object.freeze({
+      get() {
+        refresh(node);
+        track(node);
+        return node.value;
+      },
+    });
+  }
+
+  function checkDisposal() {
+    if (computing) throw new ReactiveError('E_REACTIVE_DISPOSE_IN_COMPUTED', 'cannot dispose in a pure computation');
+  }
+
+  function effect(fn) {
+    return registerEffect(fn, false);
+  }
+
+  function registerEffect(fn, internalWait) {
+    if (computing) throw new ReactiveError('E_REACTIVE_EFFECT_IN_COMPUTED', 'cannot subscribe in a pure computation');
+    const node = { kind: 'effect', fn, sources: new Map(), cleanup: undefined, disposed: false, seq: effectSeq++ };
+    batchDepth++;
+    try {
+      runEffect(node);
+      batchDepth--;
+      try { flush(); } catch (error) { batchDepth++; throw error; }
+    } catch (error) {
+      batchDepth--;
+      node.disposed = true;
+      pending.delete(node);
+      unsubscribe(node);
+      // Initial writes have already committed. Drain independent observers
+      // even when setup or cleanup fails, preserving the original failure.
+      const failures = [error];
+      try { if (typeof node.cleanup === 'function') untracked(node.cleanup); }
+      catch (cleanupError) { failures.push(cleanupError); }
+      try { flush(); } catch (pendingError) { failures.push(pendingError); }
+      if (failures.length > 1) throw new AggregateError(failures, 'reactive setup failed');
+      throw error;
+    }
+    return function dispose() {
+      if (node.disposed) return;
+      // Abort may fire synchronously from a wait predicate. Only the private
+      // waiter, which has no user cleanup, may detach during evaluation.
+      if (!internalWait) checkDisposal();
+      node.disposed = true;
+      pending.delete(node);
+      unsubscribe(node);
+      if (typeof node.cleanup === 'function') untracked(node.cleanup);
+    };
+  }
+
+  /** Group writes: effects run once, after the outermost batch. */
+  function batch(fn) {
+    batchDepth++;
+    try {
+      return fn();
+    } finally {
+      batchDepth--;
+      flush();
+    }
+  }
+
+  /** Read without subscribing. */
+  function untracked(fn) {
+    const prev = tracking;
+    tracking = null;
+    try {
+      return fn();
+    } finally {
+      tracking = prev;
+    }
+  }
+
+  return Object.freeze({ signal, computed, effect, reactive_scope, batch, untracked });
 }
 
-export function effect(fn) {
-  if (computing) throw new ReactiveError('E_REACTIVE_EFFECT_IN_COMPUTED', 'cannot subscribe in a pure computation');
-  const node = { kind: 'effect', fn, sources: new Map(), cleanup: undefined, disposed: false, seq: effectSeq++ };
-  batchDepth++;
-  try {
-    runEffect(node);
-    batchDepth--;
-    try { flush(); } catch (error) { batchDepth++; throw error; }
-  } catch (error) {
-    batchDepth--;
-    node.disposed = true;
-    pending.delete(node);
-    unsubscribe(node);
-    // Initial writes have already committed. Drain independent observers
-    // even when setup or cleanup fails, preserving the original failure.
-    const failures = [error];
-    try { if (typeof node.cleanup === 'function') untracked(node.cleanup); }
-    catch (cleanupError) { failures.push(cleanupError); }
-    try { flush(); } catch (pendingError) { failures.push(pendingError); }
-    if (failures.length > 1) throw new AggregateError(failures, 'reactive setup failed');
-    throw error;
-  }
-  return function dispose() {
-    if (node.disposed) return;
-    node.disposed = true;
-    pending.delete(node);
-    unsubscribe(node);
-    if (typeof node.cleanup === 'function') untracked(node.cleanup);
-  };
-}
-
-/** Group writes: effects run once, after the outermost batch. */
-export function batch(fn) {
-  batchDepth++;
-  try {
-    return fn();
-  } finally {
-    batchDepth--;
-    flush();
-  }
-}
-
-/** Read without subscribing. */
-export function untracked(fn) {
-  const prev = tracking;
-  tracking = null;
-  try {
-    return fn();
-  } finally {
-    tracking = prev;
-  }
-}
+export const { signal, computed, effect, reactive_scope, batch, untracked } = create_reactive_runtime();
 
 // ---------------------------------------------------------------------------
 // Keyed list reconciliation. Produces renderer-neutral ops that transform
