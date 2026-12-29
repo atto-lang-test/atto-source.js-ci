@@ -103,12 +103,12 @@ export function emitReactiveInt(tokens, CompileError) {
       cell = at('Signal');
       i++;
       take('<','int','>','(');
-      if (!cell) take('(',')','->');
+      if (!cell) take('|','|','->');
       init = (cell ? 'signal(' : 'computed(() => ') + expression() + ')';
       read = true;
       write = cell;
     } else if (at('Effect')) {
-      take('Effect','(','(',')','->','{');
+      take('Effect','(','|','|','->','{');
       init = 'scope.effect(() => { ' + mutation(false) + ' })';
       take('}');
     } else {

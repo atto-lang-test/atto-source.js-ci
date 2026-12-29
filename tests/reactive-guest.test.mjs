@@ -134,3 +134,13 @@ test('native profile parity for cutoff, integer spelling and source boundaries',
   assert.throws(() => compile('// hidden\0\n'+source), CompileError);
   assert.throws(() => compile(source.replaceAll('count','suspends')), CompileError);
 });
+
+test('require pipe-delimited zero-argument computed and effect lambdas', () => {
+  for (const head of ['Computed<int>(', 'Effect(']) {
+    for (const invalid of ['()', '|x|', '|', '|||']) {
+      const altered = source.replace(head + '||', head + invalid);
+      assert.notEqual(altered, source);
+      assert.throws(() => compile(altered), CompileError);
+    }
+  }
+});
