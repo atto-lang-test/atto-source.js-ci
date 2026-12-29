@@ -14,7 +14,26 @@ const suites=[
   ['positional',6,'253f11378b5b2531de6a7b7a52ef2b3f82f04e3aa15c0d9e4d9f548dc447076a'],
   ['overloads',13,'5bb0dff63e164d6faffd94474046f5e0b21f8c293fd0b560cc1aa74f8124e336']
 ];
+// Generic syntax rejection must not satisfy an owner, arity or initialization case.
 const reasons=new Map([
+  ['class-kind.atto',/::make requires a value struct/],
+  ['class-arity.atto',/constructor arity mismatch for Box/],
+  ['class-unknown.atto',/unknown class Missing/],
+  ['class-split.atto',/expected ;, found : at/],
+  ['class-bare.atto',/expected \(, found \. at/],
+  ['class-doubled.atto',/expected \(, found :: at/],
+  ['struct-kind.atto',/::new requires an identity class/],
+  ['struct-arity.atto',/constructor identity$/],
+  ['struct-type.atto',/constructor identity$/],
+  ['struct-unknown.atto',/unknown owner$/],
+  ['struct-split.atto',/expected \($/],
+  ['struct-bare.atto',/expected \($/],
+  ['struct-doubled.atto',/cannot combine prefix and qualified construction/],
+  ['struct-incomplete.atto',/missing initialization$/],
+  ['missing.atto',/expected ,$/],
+  ['extra.atto',/expected }$/],
+  ['types.atto',/shape field type mismatch$/],
+  ['no-fallback.atto',/constructor identity$/],
   ['tie.atto',/ambiguous overload constructor/],
   ['method-tie.atto',/ambiguous overload add/],
   ['delegate-tie.atto',/ambiguous overload constructor/],
@@ -49,9 +68,12 @@ for(const [suite,count,pin] of suites){
     const compile=()=>isClass?compileProgramV2(source):compileAttachedStruct(source,
       suite==='overloads'?{omissionDefaults:true,constructorDelegation:true}:{});
     if(expected==='reject'){
-      const reason=suite==='overloads'?reasons.get(name):isClass?/error: program v2:/:/E_ATTACHED_STRUCT:/;
+      const reason=reasons.get(name);
       assert.ok(reason,name);
-      assert.throws(compile,reason,name);
+      assert.throws(compile,error=>{
+        assert.match(error.message,isClass?/^error: program v2:/:/^E_ATTACHED_STRUCT:/,name);
+        return reason.test(error.message);
+      },name);
       rejected++;
     }else{
       const code=compile();
