@@ -1984,3 +1984,63 @@ export function inspectActorLifecycle(source) {
   take('eof');
   return Object.freeze({binding,operation,operand,destination});
 }
+
+/** Opt-in trusted-host profile. No native code runs at compile time.
+ * Never feed this artifact into the untrusted scalar module loader. */
+export function compileNativeMain(source, policy) {
+  if (policy?.profile !== 'regular') throw new CompileError('E_NATIVE_DENIED');
+  const {tokens, ownershipBang} = lex(source);
+  let index = 0;
+  function reject() {
+    throw new CompileError('E_NATIVE_SOURCE', tokens[index] ?? tokens.at(-1));
+  }
+  function take(value) {
+    if (tokens[index]?.value !== value) reject();
+    index++;
+  }
+  function name() {
+    const token = tokens[index];
+    if (token.kind !== 'id' || !/^[a-z_][a-z_0-9]{0,62}$/.test(token.value) ||
+        ['mut','suspends','main','int','pub','fnc','import','from','return','const','let','val'].includes(token.value))
+      reject();
+    index++;
+    return token.value;
+  }
+  function scalar() {
+    const negative = tokens[index].value === '-';
+    if (negative) index++;
+    if (tokens[index].kind !== 'int') reject();
+    const n = BigInt(tokens[index++].value.replaceAll('_','')) * (negative ? -1n : 1n);
+    if (BigInt.asIntN(64,n) !== n) reject();
+    return n;
+  }
+  if (ownershipBang) reject();
+  take('import');
+  const alias = name();
+  take('from');
+  const literal = tokens[index++];
+  const match = literal.kind === 'string' &&
+    /^"native:([a-z_][a-z_0-9]{0,62})"$/.exec(literal.value.raw);
+  if (!match) reject();
+  const pkg = match[1];
+  for (const token of [';','pub','fnc','main','(',')',':','int','{','return',alias,'.']) take(token);
+  const symbol = name();
+  take('(');
+  const a = scalar();
+  take(',');
+  const b = scalar();
+  for (const token of [')',';','}','<eof>']) take(token);
+  function authorize() {
+    if (policy.profile !== 'regular' || policy.package !== pkg ||
+        policy.symbol !== symbol || policy.signature !== 'i64,i64->i64')
+      throw new CompileError('E_NATIVE_DENIED');
+  }
+  authorize();
+  return Object.freeze({async main() {
+    authorize();
+    const result = await policy.invoke(pkg, symbol, a, b);
+    if (typeof result !== 'bigint' || BigInt.asIntN(64,result) !== result)
+      throw new RangeError('E_NATIVE_RESULT');
+    return result;
+  }});
+}
