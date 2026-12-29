@@ -217,7 +217,10 @@ function waitUntil(get, predicate, { signal: abort } = {}) {
         if (done) return;
         const value = get();
         try {
-          const matches = untracked(() => predicate(value));
+          let matches;
+          computing++;
+          try { matches = untracked(() => predicate(value)); }
+          finally { computing--; }
           if (typeof matches !== 'boolean') throw new TypeError('expected synchronous boolean predicate');
           if (matches) finish(resolve, value);
         } catch (error) {
@@ -294,7 +297,13 @@ export function effect(fn) {
     node.disposed = true;
     pending.delete(node);
     unsubscribe(node);
-    if (typeof node.cleanup === 'function') untracked(node.cleanup);
+    // Initial writes have already committed. Drain independent observers
+    // even when setup or cleanup fails, preserving the original failure.
+    const failures = [error];
+    try { if (typeof node.cleanup === 'function') untracked(node.cleanup); }
+    catch (cleanupError) { failures.push(cleanupError); }
+    try { flush(); } catch (pendingError) { failures.push(pendingError); }
+    if (failures.length > 1) throw new AggregateError(failures, 'reactive setup failed');
     throw error;
   }
   return function dispose() {

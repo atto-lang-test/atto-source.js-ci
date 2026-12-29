@@ -1,3 +1,4 @@
+import {emitReactiveInt} from './reactive-int-v1.mjs';
 import {architectureDeclarationsFromTokens} from "./architecture-declarations-v1.mjs";
 import {schemaBodyFromTokens,canonicalBodyIR} from "./schema-body-v1.mjs";
 import {schemaHeaderFromTokens} from "./schema-header-resolution-v1.mjs";
@@ -1795,6 +1796,11 @@ export function compileOpaqueNewtypes(source) {
 }
 
 export function compile(source) {
+  if (typeof source === "string" && source.includes("Signal")) {
+    const ts = checkedSourceTokens(source, true);
+    if (ts.some((t,i) => t.value === "Signal" && ts[i-1]?.value === "=" && ts[i+1]?.value === "<"))
+      return emitReactiveInt(ts, CompileError);
+  }
   // Match real declarations only. Keep scalar IR and untrusted entry points
   // closed until they can represent and meter nominal Result operations.
   if (typeof source === 'string' && source.includes('newtype')) {
