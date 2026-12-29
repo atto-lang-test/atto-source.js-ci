@@ -31,3 +31,41 @@ test('closed syntax and admission before host invocation', async () => {
   for (const value of [42,2n**63n])
     await assert.rejects(compileNativeMain(source,{...grant,invoke:()=>value}).main(),/E_NATIVE_RESULT/);
 });
+
+import {mkdtempSync,writeFileSync,rmSync,existsSync,readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+
+test('bounded helper output, cancellation, timeout and admission', {skip:process.platform!=='linux'}, async t => {
+  const store = mkdtempSync(join(tmpdir(),'native-limit-'));
+  t.after(()=>rmSync(store,{recursive:true,force:true}));
+  const helper = join(store,'helper');
+  const pid = join(store,'pid');
+  const script = text => writeFileSync(helper,'#!/bin/sh\n'+text+'\n',{mode:0o700});
+  const compile = extra => compileNativeNodeMain(source,{...grant,mode:'standalone',
+    helper,store,digest:'a'.repeat(64),...extra});
+  for (const options of [{maxInFlight:0},{timeoutMs:Infinity},{signal:{}}])
+    assert.throws(()=>compile(options),/E_NATIVE_LIMIT/);
+  script('trap "" TERM; echo $$ > "$5/pid"; exec /bin/sleep 10');
+  const controller = new AbortController();
+  const program = compile({signal:controller.signal});
+  const pending = program.main();
+  for (let i=0;i<200 && !existsSync(pid);i++) await delay(5);
+  assert.ok(existsSync(pid));
+  await assert.rejects(program.main(),/E_NATIVE_BUSY/);
+  controller.abort();
+  await assert.rejects(pending,/E_NATIVE_CANCELLED/);
+  assert.throws(()=>process.kill(Number(readFileSync(pid,'utf8')),0),{code:'ESRCH'});
+  await assert.rejects(program.main(),/E_NATIVE_CANCELLED/);
+  const limited = compile({timeoutMs:100});
+  await assert.rejects(limited.main(),/E_NATIVE_TIMEOUT/);
+  script('echo 42');
+  assert.equal(await limited.main(),42n);
+  script('echo 42; echo 7');
+  await assert.rejects(compile().main(),/E_NATIVE_RESULT/);
+  script('head -c 5000 /dev/zero >&2; echo 42');
+  await assert.rejects(compile().main(),/E_NATIVE_OUTPUT_LIMIT/);
+  script('echo private-detail >&2; exit 6');
+  await assert.rejects(compile().main(),{message:'E_NATIVE_EXIT 6'});
+});

@@ -24,3 +24,11 @@ Run node --test tests/native-import.test.mjs. After make in atto-native-deps-abi
 PR 1 and cargo build --locked in atto-package.rs PR 6, run
 node tests/native-linux.mjs /absolute/abi/root /absolute/path/to/atto-package.
 Omit the final argument to exercise standalone mode.
+
+The Node host accepts an optional host-owned AbortSignal (signal), timeoutMs
+(1–60000, default 15000) and maxInFlight per compiled module (1–64, default 1).
+Excess calls fail immediately with E_NATIVE_BUSY. Timeout or abort kills the
+helper and waits for close. Use a Linux manager with exec dispatch (PR 6).
+Cancellation cannot roll back side effects or control detached descendants.
+Native code must not retain descriptors in child processes. Combined stdout
+and stderr are bounded to 4096 bytes. Errors omit raw host paths and stderr.
