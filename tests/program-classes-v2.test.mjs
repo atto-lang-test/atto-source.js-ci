@@ -234,3 +234,11 @@ test('virtual class construction shares checked newClass IR and method dispatch'
   for(const expr of ['Box::make()','Missing::new()','Box::new(1)','Box::new','Box: :new()'])
     assert.throws(()=>compileProgramV2(source(expr)),expr);
 });
+
+test('qualified construction preserves the invocation root for chained calls',async()=>{
+  for(const suffix of ['.answer.!','.answer::call!']){
+    const source=expr=>'pub define class Box as pub answer():int{return 42;} end pub fnc main():int{return '+expr+suffix+';}';
+    assert.deepEqual(compileToProgramIRV2(source('Box::new()')),compileToProgramIRV2(source('new Box()')));
+    assert.equal((await load(source('Box::new()'),suffix)).main(),42n);
+  }
+});
