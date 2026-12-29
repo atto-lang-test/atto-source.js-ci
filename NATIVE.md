@@ -32,3 +32,7 @@ helper and waits for close. Use a Linux manager with exec dispatch (PR 6).
 Cancellation cannot roll back side effects or control detached descendants.
 Native code must not retain descriptors in child processes. Combined stdout
 and stderr are bounded to 4096 bytes. Errors omit raw host paths and stderr.
+
+Run node tests/native-cancel-linux.mjs /absolute/path/to/atto-package to
+exercise project cancellation against the actual package launcher with a
+controlled long-running helper. The test verifies the helper PID disappears.
