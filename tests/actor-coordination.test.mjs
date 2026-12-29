@@ -1,0 +1,83 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {setImmediate as turn} from 'node:timers/promises';
+import {ActorCoordination} from '../src/actor-coordination.mjs';
+
+const job=(operationId,lockId=1,actorGeneration=1)=>({
+  operationId, lockId, actorId:7, actorGeneration, bytes:4
+});
+function setup(overrides={}) {
+  const trace=[];
+  const coordinator=new ActorCoordination(1,{
+    acquire(t) { trace.push('claim'+t.operationId); return t.operationId; },
+    release(g) { trace.push('release'+g); },
+    publish(g,r,v) { trace.push('write'+g); return v; },
+    ...overrides
+  });
+  return {trace,coordinator};
+}
+
+test('concurrent invocations progress on other keys while one key stays FIFO',async()=>{
+  const {trace,coordinator:c}=setup();
+  const gate=Promise.withResolvers();
+  const first=c.run(job(1),()=>gate.promise);
+  const second=c.run(job(2),write=>write(0,11));
+  assert.equal(await c.run(job(3,2),write=>write(0,22)),22);
+  assert.deepEqual(trace,['claim1','claim3','write3','release3']);
+  gate.resolve();
+  await first;
+  assert.equal(await second,11);
+  assert.deepEqual(trace.slice(4),['release1','claim2','write2','release2']);
+});
+
+test('retire during acquisition refunds a late grant and removes queued peers',async()=>{
+  const gate=Promise.withResolvers();
+  const {trace,coordinator:c}=setup({acquire:t=>t.operationId===1?gate.promise:t.operationId});
+  const first=c.run(job(1),()=>assert.fail());
+  const next=c.run(job(2),()=>assert.fail());
+  const successor=c.run(job(3,1,2),write=>write(0,5));
+  await turn();
+  c.retire(7,1);
+  await assert.rejects(next,{name:'AbortError'});
+  gate.resolve(1);
+  await assert.rejects(first,{name:'AbortError'});
+  assert.equal(await successor,5);
+  assert.deepEqual(trace,['release1','write3','release3']);
+});
+
+test('one publication per scope and no escaped write authority',async()=>{
+  const {coordinator:c}=setup();
+  let escaped;
+  await c.run(job(1),write=>{
+    escaped=write;
+    const result=write(0,1);
+    assert.throws(()=>write(0,2),/inactive/);
+    return result;
+  });
+  assert.throws(()=>escaped(1,3),/inactive/);
+});
+
+test('quiesce waits for detached I/O and reports ambiguity on cancellation',async()=>{
+  const gate=Promise.withResolvers();
+  const {coordinator:c,trace}=setup({publish:()=>gate.promise});
+  const result=c.run(job(1),async write=>{write(0,1);await gate.promise;});
+  await turn();
+  c.quiesce();
+  assert.equal(c.drained,false);
+  assert.throws(()=>c.run(job(2),()=>{}),/quiescing/);
+  gate.resolve();
+  await assert.rejects(result,{code:'E_COORDINATION_OUTCOME_UNKNOWN',operationId:1});
+  assert.deepEqual(trace,['claim1','release1']);
+  assert.equal(c.drained,true);
+});
+
+test('abort before dispatch skips admission and permits operation ID reuse',async()=>{
+  const {coordinator:c,trace}=setup();
+  const ac=new AbortController();
+  const result=c.run(job(1),()=>assert.fail(),{signal:ac.signal});
+  ac.abort();
+  await assert.rejects(result,{name:'AbortError'});
+  assert.deepEqual(trace,[]);
+  await c.run(job(1),()=>42);
+  assert.deepEqual(trace,['claim1','release1']);
+});
