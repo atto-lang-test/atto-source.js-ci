@@ -41,3 +41,19 @@ The opt-in lowerNativeMain(source, policy) entry point returns a frozen scalar
 call description with package, symbol, signature and two BigInt operands. It
 does not load code or retain the policy. Treat it as data. AOT execution
 must independently reauthorize the package, symbol, signature and image.
+
+### Shared native call capacity
+
+A host can use createNativeBudget(limit) from native-host.node to bound the
+total active calls across a group of compiled modules in one Node isolate.
+Pass the same opaque token as config.budget to every member. The budget and
+the module's maxInFlight both apply. Limits are integers from 1 to 64.
+A saturated group rejects calls with E_NATIVE_BUSY without starting a helper
+or adding a pending queue. An omitted budget retains per-module admission.
+
+A module's AbortSignal cancels only calls bound to that signal. Await
+budget.close() to stop admission permanently, cancel the group and wait for
+all its active helpers to close. Calls using a closed token fail with
+E_NATIVE_CANCELLED. Repeated close calls return the same promise. Host policy
+must keep the signal and budget identities fixed after compilation. Budget
+objects do not coordinate other Node workers, processes or machines.

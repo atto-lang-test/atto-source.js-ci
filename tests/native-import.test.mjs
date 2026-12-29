@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {lowerNativeMain,compileNativeMain,compileUntrusted,compile} from '../src/compiler.mjs';
-import {compileNativeNodeMain} from '../src/native-host.node.mjs';
+import {compileNativeNodeMain,createNativeBudget} from '../src/native-host.node.mjs';
 
 const source = 'import m from "native:math"; pub fnc main(): int { return m.maximum(-2, 42); }';
 const grant = {profile:'regular',package:'math',symbol:'maximum',signature:'i64,i64->i64'};
@@ -76,4 +76,71 @@ test('AOT lowering needs a grant, preserves i64 and never invokes the host', () 
   assert.deepEqual(plan,{package:'math',symbol:'maximum',signature:'i64,i64->i64',a:-2n,b:42n});
   assert.throws(()=>lowerNativeMain(source,{...grant,profile:'tenant'}), /E_NATIVE_DENIED/);
   assert.throws(()=>lowerNativeMain(source,{...grant,symbol:'other'}), /E_NATIVE_DENIED/);
+});
+
+test('only host-created budgets are admitted and close is permanent', async () => {
+  for (const n of [0, -1, 65, Infinity, 1.5, undefined, '1'])
+    assert.throws(()=>createNativeBudget(n),/E_NATIVE_LIMIT/);
+  const budget = createNativeBudget(1);
+  const config = {...grant,mode:'standalone',helper:'/unused',store:'/unused',digest:'a'.repeat(64),budget};
+  for (const forged of [{...budget},null,1])
+    assert.throws(()=>compileNativeNodeMain(source,{...config,budget:forged}),/E_NATIVE_LIMIT/);
+  const module = compileNativeNodeMain(source,config);
+  delete config.budget;
+  await assert.rejects(module.main(),/E_NATIVE_DENIED/);
+  config.budget = budget;
+  await budget.close();
+  await assert.rejects(module.main(),/E_NATIVE_CANCELLED/);
+  await assert.rejects(compileNativeNodeMain(source,config).main(),/E_NATIVE_CANCELLED/);
+});
+
+test('a shared cap spans modules, returns capacity on failure and drains helpers', {
+  skip:process.platform !== 'linux', timeout:15000
+}, async t => {
+  const store = mkdtempSync(join(tmpdir(),'native-budget-'));
+  const budget = createNativeBudget(2);
+  t.after(async () => {
+    await budget.close();
+    rmSync(store,{recursive:true,force:true});
+  });
+  const compile = (helper,extra) => compileNativeNodeMain(source,{
+    ...grant,mode:'standalone',helper:join(store,helper),store,digest:'a'.repeat(64),budget,...extra
+  });
+  const script = (file,body) => writeFileSync(join(store,file),'#!/bin/sh\n'+body+'\n',{mode:0o700});
+  for (const name of ['one','two'])
+    script(name,'echo $$ > "$5/'+name+'.pid"; exec /bin/sleep 12');
+  script('ok','echo 42');
+  const local = new AbortController();
+  const one = compile('one',{signal:local.signal});
+  const two = compile('two');
+  const other = compile('ok',{maxInFlight:64});
+  const first = assert.rejects(one.main(),/E_NATIVE_CANCELLED/);
+  await assert.rejects(one.main(),/E_NATIVE_BUSY/); // per-module cap still applied
+  const second = assert.rejects(two.main(),/E_NATIVE_CANCELLED/);
+  await assert.rejects(other.main(),/E_NATIVE_BUSY/);
+  async function readPid(name) {
+    const file = join(store,name+'.pid');
+    for (let i=0;i<500;i++) {
+      if (existsSync(file)) {
+        const pid = Number(readFileSync(file,'utf8'));
+        if (Number.isInteger(pid) && pid>0) return pid;
+      }
+      await delay(5);
+    }
+    assert.fail('helper failed to start');
+  }
+  const pid1 = await readPid('one'), pid2 = await readPid('two');
+  local.abort();
+  await assert.rejects(other.main(),/E_NATIVE_BUSY/); // aborted but not reaped
+  await first;
+  assert.throws(()=>process.kill(pid1,0),{code:'ESRCH'});
+  process.kill(pid2,0); // local cancellation leaves the other module alive
+  await assert.rejects(compile('missing').main(),{message:'E_NATIVE_SPAWN'});
+  assert.equal(await other.main(),42n);
+  const draining = budget.close();
+  assert.equal(budget.close(),draining);
+  await assert.rejects(other.main(),/E_NATIVE_CANCELLED/);
+  await draining;
+  assert.throws(()=>process.kill(pid2,0),{code:'ESRCH'});
+  await second;
 });
