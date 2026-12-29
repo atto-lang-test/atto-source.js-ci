@@ -360,3 +360,53 @@ test('nominal shape arguments resolve by owner even for identical layouts',async
   assert.equal(await run(compileAttachedStruct(src)),42n);
   assert.throws(()=>compileAttachedStruct(src.replace('R::make','L::make')),/constructor identity/);
 });
+
+test('named arguments stage source order before formal permutation and default binding',async()=>{
+  const source=`define struct A { int x; } with {
+    constructor(int a, int b? ??= 2, int c? ??= 3){self.x=a+b+c;}
+    mut mtd set(int a,int b):void{self.x=a-b;}
+    mtd read(int a,int b):int{return self.x+a-b;}
+  } fnc main():int {
+    let mut a=A::make(c:10+1,a:20+2);
+    a.set(b:30+3,a:40+4);
+    return a.read(b:50+5,a:60+6);
+  }`;
+  const esm=compileOverloads(source);
+  const traced=esm.replace('function _checked(v){','export const trace=[]; function _checked(v){trace.push(v);');
+  const guest=await import('data:text/javascript,'+encodeURIComponent(traced));
+  assert.equal(guest.main(),22n);
+  assert.deepEqual(guest.trace,[11n,22n,24n,35n,33n,44n,11n,55n,66n,77n,22n]);
+  assert.throws(()=>compileOverloads(source.replace('a:20+2','c:20+2')),/duplicate argument/);
+  assert.throws(()=>compileOverloads(source.replace('a:20+2','20+2')),/positional after named/);
+  assert.throws(()=>compileAttachedStruct(source),/omission profile/);
+});
+test('named delegation preserves explicit arguments and fills only missing slots',async()=>{
+  const src=overloadSource('constructor(){constructor(z:1,x:39);} constructor(int x,int y? ??= 2,int z? ??= 0){self.x=x+y+z;}','A::make()');
+  const compile=s=>compileAttachedStruct(s,{constructorDelegation:true,omissionDefaults:true});
+  assert.equal(await run(compile(src)),42n);
+  assert.throws(()=>compile(src.replace('z:1','x:1')),/duplicate argument/);
+});
+test('contextual named inference uses only previously supplied types',async()=>{
+  const source=`define struct L {int n;} with {constructor(int n){self.n=n;}}
+    define struct R {int n;} with {constructor(int n){self.n=n;}}
+    define struct P {L l;R r;} with {
+      constructor(int tag,L item,R extra){self.l=item;self.r=extra;}
+      constructor(bool tag,R item,L extra){self.r=item;self.l=extra;}
+    } fnc main():int{
+      let p=P::make(tag:1,item:make {n:2},extra:R::make{40});
+      return p.l.n+p.r.n;
+    }`;
+  assert.equal(await run(compileOverloads(source)),42n);
+  assert.equal(await run(compileOverloads(source.replace('tag:1,item:make {n:2},extra:R::make{40}','extra:R::make{40},item:make {n:2},tag:1'))),42n);
+  assert.throws(()=>compileOverloads(source.replace('tag:1,item:make {n:2},','item:make {n:2},tag:1,')),/ambiguous/);
+});
+test('nontrailing omission cannot consume a required positional slot',async()=>{
+  const s=`define struct A { int x; } with {
+    constructor(int first? ??= 40,int last){self.x=first+last;}
+    mtd add(int n? ??= 0,int tail):int{return self.x+n+tail;}
+  } fnc main():int {const A a=A::make(last:1);return a.add(tail:1);}`;
+  assert.equal(await run(compileOverloads(s)),42n);
+  assert.equal(await run(compileOverloads(s.replace('last:1','2,3').replace('tail:1','5,6'))),16n);
+  for(const bad of [s.replace('last:1','1'),s.replace('last:1',''),s.replace('tail:1','1'),s.replace('last:1','first:1')])
+    assert.throws(()=>compileOverloads(bad),/identity|missing argument/);
+});
