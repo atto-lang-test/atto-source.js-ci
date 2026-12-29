@@ -57,3 +57,16 @@ all its active helpers to close. Calls using a closed token fail with
 E_NATIVE_CANCELLED. Repeated close calls return the same promise. Host policy
 must keep the signal and budget identities fixed after compilation. Budget
 objects do not coordinate other Node workers, processes or machines.
+
+### Host-owned storage
+
+On Linux set config.workDir to an existing absolute directory path for
+helpers that open persistent data files relative to their working directory.
+Use a private directory owned by the effective host user with mode 0700.
+Empty components, dot segments and symlinks anywhere in the path are refused.
+The host walks directory descriptors at compile time and again on every
+admitted call, checking directory identity and permissions. It pins the
+descriptor through child startup using procfs. Changing the configured path
+requires recompilation. Without workDir the helper inherits the existing
+working directory. This does not sandbox a library or validate the files
+inside the directory. Protect those files and the directory hierarchy.

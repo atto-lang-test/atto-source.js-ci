@@ -1,15 +1,16 @@
 import {spawn} from 'node:child_process';
 import {addAbortListener} from 'node:events';
+import {closeSync, constants, fstatSync, openSync} from 'node:fs';
 import {isAbsolute} from 'node:path';
 import {compileNativeMain} from './compiler.mjs';
 
 // A rejected operation must not release capacity while its helper still runs.
-function run(executable, args, signal, timeoutMs) {
+function run(executable, args, signal, timeoutMs, cwd) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     let child;
     try {
-      child = spawn(executable, args, {env:{}, stdio:['ignore','pipe','pipe']});
+      child = spawn(executable, args, {cwd, env:{}, stdio:['ignore','pipe','pipe']});
     } catch {
       return reject(new Error('E_NATIVE_SPAWN'));
     }
@@ -47,6 +48,34 @@ function run(executable, args, signal, timeoutMs) {
   });
 }
 const absolute = p => typeof p === 'string' && isAbsolute(p);
+
+// Walk pinned directory descriptors. Checking realpath then spawning by the
+// original pathname would permit a replacement between inspection and chdir.
+function withWorkDir(path, expected, use) {
+  if (path === undefined) return use(undefined, undefined);
+  let fd;
+  try {
+    if (process.platform !== 'linux' || !absolute(path)) throw new Error();
+    const flags = constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY;
+    fd = openSync('/', flags);
+    for (const part of path.slice(1).split('/')) {
+      if (!part || part === '.' || part === '..') throw new Error();
+      const parent = fd;
+      fd = openSync('/proc/self/fd/'+parent+'/'+part, flags);
+      closeSync(parent);
+    }
+    const stat = fstatSync(fd,{bigint:true});
+    if (stat.uid !== BigInt(process.geteuid()) || (stat.mode & 0o7777n) !== 0o700n ||
+        (expected && (stat.dev !== expected.dev || stat.ino !== expected.ino)))
+      throw new Error();
+    // spawn performs chdir before returning. Never change the parent's cwd.
+    return use('/proc/self/fd/'+fd,stat);
+  } catch {
+    throw new Error('E_NATIVE_WORKDIR');
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
 const validLimit = n => Number.isInteger(n) && n >= 1 && n <= 64;
 const budgets = new WeakMap();
 
@@ -84,6 +113,8 @@ export function compileNativeNodeMain(source, config) {
     throw new Error('E_NATIVE_LIMIT');
   const signal = shared && localSignal ? AbortSignal.any([shared.signal,localSignal])
     : shared?.signal ?? localSignal;
+  const {workDir} = config;
+  const identity = withWorkDir(workDir,undefined,(_,stat)=>stat);
   let active = 0;
   let executable, prefix;
   if (mode === 'project' && absolute(manager) && absolute(manifest)) {
@@ -99,7 +130,7 @@ export function compileNativeNodeMain(source, config) {
     get profile() { return config.profile; },
     package: pkg, symbol, signature,
     async invoke(name, fn, a, b) {
-      if (config.budget !== budget || config.signal !== localSignal ||
+      if (config.workDir !== workDir || config.budget !== budget || config.signal !== localSignal ||
           config.package !== name || config.symbol !== fn || config.signature !== signature ||
           config.digest !== digest || config.mode !== mode || config.helper !== helper ||
           config.store !== store || config.manager !== manager || config.manifest !== manifest)
@@ -112,7 +143,8 @@ export function compileNativeNodeMain(source, config) {
       active++;
       if (shared) shared.active++;
       try {
-        return await run(executable,[...prefix,'call',fn,String(a),String(b)],signal,timeoutMs);
+        return await withWorkDir(workDir,identity,cwd =>
+          run(executable,[...prefix,'call',fn,String(a),String(b)],signal,timeoutMs,cwd));
       } finally {
         active--;
         if (shared) {

@@ -32,7 +32,7 @@ test('closed syntax and admission before host invocation', async () => {
     await assert.rejects(compileNativeMain(source,{...grant,invoke:()=>value}).main(),/E_NATIVE_RESULT/);
 });
 
-import {mkdtempSync,writeFileSync,rmSync,existsSync,readFileSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,rmSync,existsSync,readFileSync,chmodSync,mkdirSync,renameSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -143,4 +143,34 @@ test('a shared cap spans modules, returns capacity on failure and drains helpers
   await draining;
   assert.throws(()=>process.kill(pid2,0),{code:'ESRCH'});
   await second;
+});
+
+test('host workDir is private, stable, and pinned through spawn', {skip:process.platform !== 'linux'}, async t => {
+  const store = mkdtempSync(join(tmpdir(),'native-work-'));
+  t.after(()=>rmSync(store,{recursive:true,force:true}));
+  const helper = join(store,'helper'), workDir = join(store,'db'), alias = join(store,'alias');
+  mkdirSync(workDir,{mode:0o700});
+  symlinkSync(store,alias);
+  writeFileSync(helper,'#!/bin/sh\necho record >> records\necho 42\n',{mode:0o700});
+  const config = {...grant,mode:'standalone',helper,store,digest:'a'.repeat(64),workDir};
+  const compile = path => compileNativeNodeMain(source,{...config,workDir:path});
+  for (const invalid of [null,'relative',helper,alias,join(alias,'db'),store+'/../db',store+'/./db'])
+    assert.throws(()=>compile(invalid),/E_NATIVE_WORKDIR/);
+  const cwd = process.cwd();
+  const program = compileNativeNodeMain(source,config);
+  assert.equal(await program.main(),42n);
+  assert.equal(await program.main(),42n);
+  assert.equal(process.cwd(),cwd);
+  assert.equal(readFileSync(join(workDir,'records'),'utf8'),'record\nrecord\n');
+  config.workDir = store;
+  await assert.rejects(program.main(),/E_NATIVE_DENIED/);
+  config.workDir = workDir;
+  chmodSync(workDir,0o750);
+  assert.throws(()=>compile(workDir),/E_NATIVE_WORKDIR/);
+  await assert.rejects(program.main(),/E_NATIVE_WORKDIR/);
+  chmodSync(workDir,0o700);
+  renameSync(workDir,join(store,'old'));
+  mkdirSync(workDir,{mode:0o700});
+  await assert.rejects(program.main(),/E_NATIVE_WORKDIR/);
+  assert.equal(existsSync(join(workDir,'records')),false);
 });
