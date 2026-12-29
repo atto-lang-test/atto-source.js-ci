@@ -439,7 +439,7 @@ class Reader{
     }
     this.i=resume;
     for(const owner of this.owners.values()){
-      demand(owner.ctors.length,'constructor required');
+      // A field-only owner admits positional braces. Calls still require a constructor.
       for(const ctor of owner.ctors)this.indexMember(owner,'constructor',ctor);
       this.resolveDelegates(owner);
       for(const method of owner.methods.values())this.indexMember(owner,method.name,method);
@@ -687,6 +687,7 @@ class Reader{
   shapeValue(o,depth=0){
     demand(depth<16,'shape nesting limit');
     this.need('{');
+    demand(this.peek()!=='}','missing positional fields');
     const slots=[];
     for(const [index,field] of o.fields.entries()){
       if(index)this.need(',');

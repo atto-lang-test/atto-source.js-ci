@@ -11,10 +11,13 @@ import {compileAttachedStruct} from '../src/attached-struct-v1.mjs';
 const [, ,root,attoc]=process.argv;
 assert.ok(process.argv.length===4 && lstatSync(root).isDirectory(),'expected fixture root and attoc');
 const suites=[
+  ['fieldwise-and-nontrailing-v1.json','0134a6b0d8130893093da67a42254d13925c4c5c5959354442dabb47cbae5fa4',8,10],
   ['named-overloads-v1.json','6c4fb9f00e52b7322347efbadab8e489c51938b5957e0065bffa341a137def38',26,20],
   ['nested-positional-v1.json','4819740d5f13ff0ddc1f64c72351b152a194edbf2c29d6f4f746423c41c71727',7,9]
 ];
 const reasons=new Map([
+  ['no-ctor',[/constructor identity/,'E_ARITY']],
+  ['required',[/missing required parameter|missing argument/,'E_ARITY']],
   ['argument type',[/argument type/,'E_TYPE']],
   ['missing argument',[/missing argument/,'E_ARITY']],
   ['duplicate argument',[/duplicate argument/,'E_DUPLICATE']],
@@ -24,7 +27,7 @@ const reasons=new Map([
   ['inconsistent labels',[/inconsistent labels/,'E_ARGUMENT_LABEL']],
   ['nominal',[/shape field type mismatch|unknown shape owner/,'E_TYPE']],
   ['type',[/shape field type mismatch/,'E_TYPE']],
-  ['arity',[/expected [,}]/,'E_ARITY']],
+  ['arity',[/expected [,}]|missing positional fields/,'E_ARITY']],
   ['projection',[/unknown field/,'E_TYPE']],
   ['readonly',[/immutable receiver/,'E_BORROW_MUT_REQUIRED']]
 ]);
