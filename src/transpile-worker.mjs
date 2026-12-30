@@ -385,6 +385,15 @@ function compile_worker(source, extract) {
       left={kind:'boolop',op:'XOR',left:lhs,right:rhs,type:'bool'};
     }else if(/^[A-Za-z_][A-Za-z_0-9]*$/.test(peek()??'')&&!reserved.has(peek())){
       const slot=lookup(tokens[i++]);left={kind:'local',slot:slot.id,type:slot.type};
+      if(peek()==='.' && ['wrapping_add','wrapping_sub'].includes(tokens[i+1])){
+        i++;
+        const op=tokens[i++];
+        typed(left,'int');
+        expect('(');
+        const right=typed(parse_expression(0,depth+1),'int');
+        expect(')');
+        left={op,left,right,type:'int'};
+      }
     }else throw new TranspileError('E_UNSUPPORTED_EXPRESSION');
     while(Object.hasOwn(precedence,peek()) && precedence[peek()]>=min_prec){
       const prec=precedence[peek()];
@@ -468,10 +477,13 @@ function compile_worker(source, extract) {
       return BigInt.asUintN(64,signed);
     });
     const updates=preludes.slice(next_slot).map(({kind,slot,value})=>{
-      if (kind!=='set' || value.op!=='^^' || value.type!=='int' ||
+      const op=value?.op==='^^' ? 'x'
+        : extract===2 && value?.op==='wrapping_add' ? 'a'
+        : extract===2 && value?.op==='wrapping_sub' ? 's' : null;
+      if (kind!=='set' || !op || value.type!=='int' ||
           value.left.kind!=='local' || value.left.slot!==slot ||
           value.right.kind!=='local' || value.right.slot===slot) reject();
-      return {dst:slot,src:value.right.slot};
+      return {op,dst:slot,src:value.right.slot};
     });
     if (extract===2) {
       // Only initialized, private scalar lexical slots enter this region.
@@ -480,7 +492,7 @@ function compile_worker(source, extract) {
       const slots=initial.map((value,id)=>({
         name:'v'+id,id,type:'mod64',ownership:'owned',mutable:preludes[id].mutable,value
       }));
-      const steps=updates.map(({dst,src})=>({op:'x',dst:'v'+dst,src:'v'+src}));
+      const steps=updates.map(({op,dst,src})=>({op,dst:'v'+dst,src:'v'+src}));
       return {...lowerOwnedRegion(slots,steps),resultSlot:ast.slot};
     }
     const rows=updates.map(({dst,src})=>'x'+dst+src+'\n');
@@ -503,6 +515,8 @@ function compile_worker(source, extract) {
     if(node.op==='neg')return `checked(-(${emit(node.arg)}))`;
     const op=node.op;
     const left=emit(node.left),right=emit(node.right);
+    if(op==='wrapping_add'||op==='wrapping_sub')
+      return 'BigInt.asIntN(64, ('+left+') '+(op==='wrapping_add'?'+':'-')+' ('+right+'))';
     if(op==='<<<'||op==='>>>'||op==='ashr'){
       uses_shift=true;
       const static_count=Object.hasOwn(node.right,'value')?node.right.value:
