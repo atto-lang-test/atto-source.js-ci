@@ -42,6 +42,25 @@ export class ActorCoordination {
     });
   }
 
+  // The trusted host links an already compiled, pure signed-i64 transition.
+  // No queue ticket, grant, capability or provider crosses the scalar ABI.
+  runTransition(request, transition, input, options) {
+    const i64 = n => typeof n === 'bigint' && BigInt.asIntN(64,n) === n;
+    if (typeof transition !== 'function' || !i64(input))
+      throw new TypeError('expected a transition and signed i64 input');
+    if (typeof this.#provider.snapshot !== 'function')
+      throw new TypeError('provider does not support snapshots');
+    return this.run(request, async (publish, signal, snapshot) => {
+      const {revision, value} = await snapshot();
+      signal.throwIfAborted();
+      if (!i64(revision) || revision < 0n || !i64(value))
+        throw new TypeError('invalid provider snapshot');
+      const next = transition(value,input);
+      if (!i64(next)) throw new TypeError('expected signed i64 output');
+      return publish(revision,next);
+    }, options);
+  }
+
   #schedule() {
     if (this.#scheduled) return;
     this.#scheduled = true;
@@ -77,7 +96,12 @@ export class ActorCoordination {
           inflight.catch(() => {}); // observed again during mandatory settlement
           return inflight;
         };
-        const result = await entry.body(publish,signal);
+        const snapshot = () => {
+          signal.throwIfAborted();
+          if (!active || inflight) throw new Error('inactive or already writing');
+          return this.#provider.snapshot(grant);
+        };
+        const result = await entry.body(publish,signal,snapshot);
         signal.throwIfAborted();
         return result;
       } finally {

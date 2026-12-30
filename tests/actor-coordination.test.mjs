@@ -81,3 +81,31 @@ test('abort before dispatch skips admission and permits operation ID reuse',asyn
   await c.run(job(1),()=>42);
   assert.deepEqual(trace,['claim1','release1']);
 });
+
+test('compiled scalar sees only integer arguments, overflow cannot publish',async()=>{
+  const {compileAttoScalarV1}=await import('../src/atto-scalar-v1.mjs');
+  const {readFile}=await import('node:fs/promises');
+  const source=await readFile(new URL('./fixtures/coordination/balance.atto',import.meta.url),'utf8');
+  const {main}=await import('data:text/javascript,'+encodeURIComponent(compileAttoScalarV1(source)));
+  const writes=[];
+  const {coordinator:c,trace}=setup({
+    snapshot:()=>({revision:8n,value:65n}),
+    publish:(grant,revision,v)=>{writes.push([grant,revision,v]);return 9n;}
+  });
+  assert.equal(await c.runTransition(job(7),main,-20n),9n);
+  await assert.rejects(c.runTransition(job(8),main,(1n<<63n)-1n),/OVERFLOW/);
+  await assert.rejects(c.runTransition(job(9),()=>42,0n),/signed i64 output/);
+  assert.deepEqual(writes,[[7,8n,45n]]);
+  assert.deepEqual(trace,['claim7','release7','claim8','release8','claim9','release9']);
+});
+
+test('retirement during snapshot read prevents transition and releases grant',async()=>{
+  const gate=Promise.withResolvers();
+  const {coordinator:c,trace}=setup({snapshot:()=>gate.promise});
+  const result=c.runTransition(job(1),()=>assert.fail(),1n);
+  await turn();
+  c.retire(7,1);
+  gate.resolve({revision:1n,value:20n});
+  await assert.rejects(result,{name:'AbortError'});
+  assert.deepEqual(trace,['claim1','release1']);
+});
