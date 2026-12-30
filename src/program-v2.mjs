@@ -837,7 +837,7 @@ class Parser {
         return this.expression(0,{kind:'call',qualifier,name,args,...(viaScope?{virtualPath:true}:{})},true);
       }
     }
-    if(t[i].value==='new'||(t[i+1]?.value==='.'&&t[i+3]?.value==='::'&&t[i+4]?.value==='call')){
+    if(t[i].value==='new'||(t[i+1]?.value==='::'&&t[i+2]?.value==='new'&&t[i+3]?.value==='(')||(t[i+1]?.value==='.'&&t[i+3]?.value==='::'&&t[i+4]?.value==='call')){
       const saved=this.invocationRoot;
       this.invocationRoot=i;
       try{return this.expression(0,null,true);}finally{this.invocationRoot=saved;}
@@ -2672,9 +2672,15 @@ class Parser {
     if(this.peek().value==='await')
       fail('E_SUSPEND: await requires a susp/suspends callable',this.peek());
     if(this.eat('!')||this.eat('¬')||this.eat('not'))return {kind:'not',inner:this.expression(30)};
-    if(this.eat('new')){
-      const explicitRoot=this.invocationRoot===this.i-1;
+    // Both construction spellings enter the checked newClass path.
+    const qualified=this.peek().kind==='id'&&this.tokens[this.i+1]?.value==='::';
+    if(qualified&&this.tokens[this.i+2]?.value==='make')
+      fail('::make requires a value struct',this.peek());
+    const virtualNew=qualified&&this.tokens[this.i+2]?.value==='new';
+    if(virtualNew||this.eat('new')){
+      const explicitRoot=this.invocationRoot===(virtualNew?this.i:this.i-1);
       const className=this.name();
+      if(virtualNew){this.expect('::');this.expect('new');}
       this.expect('(');
       let receiver={kind:'newClass',name:className,args:this.argumentsAfterOpen()};
       while(this.eat('.')){
