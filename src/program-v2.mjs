@@ -1,3 +1,4 @@
+import {lowerForwarding} from './callback-forwarding.mjs';
 import {readScalarReceiver,lowerScalarReceivers} from './scalar-receiver.mjs';
 import {booleanInstructions} from './text-pattern-v1.mjs';
 import {regexDispatch} from './regex-dispatch-v1.mjs';
@@ -5782,7 +5783,8 @@ export function compileToProgramIRV2(source, options) {
   const sourceTokens=tokenize(source,false,false,options?.stdout===true,true,true,true);
   const transfers=new Set(sourceTokens.filter(t=>t.kind==='captureTake'));
   checkSession(sourceTokens,fail);
-  const tokens=lowerContextualScalar(sourceTokens,fail,GENERATOR_RESERVED,isProtectedPreludeIdentity,MAX_TOKENS);
+  const forwarded=lowerForwarding(sourceTokens,fail,name=>GENERATOR_RESERVED.has(name)||isProtectedPreludeIdentity(name));
+  const tokens=lowerContextualScalar(forwarded,fail,GENERATOR_RESERVED,isProtectedPreludeIdentity,MAX_TOKENS);
   rejectExecutionDomains(tokens,fail,{inlineScalarTasks:true});
   rejectUnsupportedHttpActors(tokens,fail);
   rejectUnsupportedStaticSelect(tokens);
