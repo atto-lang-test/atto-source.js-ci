@@ -153,7 +153,7 @@ export function compileNativeNodeMain(source, config) {
     return compileNativeMain(source,{
       get profile() { return current() ? 'regular' : 'denied'; },
       package:pkg,symbol,signature,
-      async openSession() {
+      async openSession(needsStatements) {
         if (!current()) throw new Error('E_NATIVE_DENIED');
         if (active >= maxInFlight) throw new Error('E_NATIVE_BUSY');
         withWorkDir(workDir,identity,()=>{});
@@ -164,13 +164,54 @@ export function compileNativeNodeMain(source, config) {
             get profile() { return current() ? 'regular' : 'denied'; }};
           worker = supervisor === undefined ? await openNativeWorker(options)
             : (await openSupervisedNativeWorker(options,supervisor)).worker;
+          // Discover support before opening SQLite or committing earlier appends.
+          if (needsStatements) {
+            let features;
+            try { features = await worker.call(Uint8Array.of(8)); }
+            catch (error) {
+              if (error.message !== 'E_NATIVE_CALL') throw error;
+              throw new Error('E_NATIVE_UNSUPPORTED_STATEMENT',{cause:error});
+            }
+            if (features < 0n || !(features & 1n)) throw new Error('E_NATIVE_UNSUPPORTED_STATEMENT');
+          }
           if (await worker.call(Uint8Array.of(1)) !== 1n) throw new Error('E_NATIVE_OPEN');
         } catch (error) {
           try { await worker?.close(); } catch { /* retain acquisition error */ }
           active--;
           throw error;
         }
+        let parentClosed = false;
         return {
+          async prepare() {
+            if (parentClosed) throw new Error('E_NATIVE_CLOSED');
+            const generation = await worker.call(Uint8Array.of(5));
+            if (generation <= 0n) throw new Error('E_NATIVE_RESULT');
+            // Neither the worker nor its statement generation escapes this scope.
+            // Never retry failed operations, even when cleanup itself fails.
+            let released = false;
+            const statement = Object.freeze({
+              async verify(id,input) {
+                if (this !== statement || released || parentClosed)
+                  throw new Error('E_NATIVE_CLOSED');
+                const frame = Buffer.alloc(input.length+17);
+                frame[0] = 6;
+                frame.writeBigInt64LE(generation,1);
+                frame.writeBigInt64LE(id,9);
+                frame.set(input,17);
+                return worker.call(frame);
+              },
+              async close() {
+                if (this !== statement || released || parentClosed)
+                  throw new Error('E_NATIVE_CLOSED');
+                released = true;
+                const frame = Buffer.alloc(9);
+                frame[0] = 7;
+                frame.writeBigInt64LE(generation,1);
+                if (await worker.call(frame) !== 1n) throw new Error('E_NATIVE_CLOSE');
+              }
+            });
+            return statement;
+          },
           append(input) {
             const frame = Buffer.alloc(input.length+1);
             frame[0] = 2;
@@ -185,6 +226,8 @@ export function compileNativeNodeMain(source, config) {
             return worker.call(frame);
           },
           async close() {
+            if (parentClosed) throw new Error('E_NATIVE_CLOSED');
+            parentClosed = true;
             try {
               if (await worker.call(Uint8Array.of(4)) !== 1n) throw new Error('E_NATIVE_CLOSE');
             } finally {

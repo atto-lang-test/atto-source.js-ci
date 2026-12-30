@@ -2073,35 +2073,65 @@ function lowerArchiveScope({tokens, position, take, name, alias, parameter, pkg,
     return id;
   }
   function sequence(...values) { for (const value of values) take(value); }
-  take('const');
-  if (peek().value === 'NativeHandle') {
-    sequence('NativeHandle','<');
-    if (peek().value !== alias) fail('E_NATIVE_HANDLE_TYPE');
-    sequence(alias,'.','Archive','>');
+  function typedOwner(type) {
+    if (peek().value === 'NativeHandle') {
+      sequence('NativeHandle','<');
+      if (peek().value !== alias) fail('E_NATIVE_HANDLE_TYPE');
+      sequence(alias,'.');
+      if (peek().value !== type) fail('E_NATIVE_HANDLE_TYPE');
+      sequence(type,'>');
+    }
+    return binding();
   }
-  const owner = binding();
+  take('const');
+  const owner = typedOwner('Archive');
   sequence('=',alias,'.','open_blocking','(',')',';');
   const steps = [];
   const locals = new Map();
-  let closed = false, deferred = false;
+  const resources = new Map();
+  function emit(step) {
+    if (steps.length >= 64) fail('E_NATIVE_HANDLE_LIMIT');
+    return steps.push(Object.freeze(step)) - 1;
+  }
+  // One lexical identity per acquisition, even when the adapter reuses
+  // its internal slot. Keep retired identities to diagnose stale accesses.
+  function acquire(id, parent) {
+    if (parent?.closed) fail('E_NATIVE_USE_AFTER_CLOSE');
+    if (parent?.child) fail('E_NATIVE_HANDLE_BUSY');
+    const resource = {slot:resources.size,parent,child:null,closed:false,deferred:false};
+    resources.set(id,resource);
+    if (parent) parent.child = resource;
+    return resource;
+  }
+  const root = acquire(owner,null);
   function close(defer) {
-    if (closed || deferred) fail('E_NATIVE_DOUBLE_CLOSE');
-    sequence(owner,'.','close','(',')',';');
-    if (defer) deferred = true;
-    else closed = true;
+    const id = peek().value;
+    const resource = resources.get(id);
+    if (!resource) fail('E_NATIVE_HANDLE_OPERAND');
+    if (resource.closed || resource.deferred) fail('E_NATIVE_DOUBLE_CLOSE');
+    if (resource.child) fail('E_NATIVE_LIVE_CHILD');
+    sequence(id,'.','close','(',')',';');
+    if (defer) resource.deferred = true;
+    else {
+      resource.closed = true;
+      if (resource.parent) {
+        resource.parent.child = null;
+        emit({op:'close',slot:resource.slot});
+      }
+    }
   }
   function result() {
-    if (peek().value === owner && tokens[position()+1]?.value !== '.')
-      fail('E_NATIVE_HANDLE_ESCAPE');
-    if (peek().value !== owner) {
-      const slot = locals.get(peek().value);
+    const id = peek().value;
+    const receiver = resources.get(id);
+    if (!receiver) {
+      const slot = locals.get(id);
       if (slot === undefined) fail('E_NATIVE_HANDLE_OPERAND');
       name();
       return slot;
     }
-    if (closed) fail('E_NATIVE_USE_AFTER_CLOSE');
-    if (steps.length >= 64) fail('E_NATIVE_HANDLE_LIMIT');
-    sequence(owner,'.');
+    if (tokens[position()+1]?.value !== '.') fail('E_NATIVE_HANDLE_ESCAPE');
+    if (receiver.closed) fail('E_NATIVE_USE_AFTER_CLOSE');
+    sequence(id,'.');
     const op = name();
     take('(');
     let row;
@@ -2110,23 +2140,31 @@ function lowerArchiveScope({tokens, position, take, name, alias, parameter, pkg,
       if (row === undefined) fail('E_NATIVE_HANDLE_OPERAND');
       name();
       take(',');
-    } else if (op !== 'append_blocking') fail('E_NATIVE_HANDLE_METHOD');
+    } else if (receiver !== root || op !== 'append_blocking') fail('E_NATIVE_HANDLE_METHOD');
     if (peek().value !== parameter) fail('E_NATIVE_HANDLE_OPERAND');
     sequence(parameter,')');
-    return steps.push(Object.freeze({op,row})) - 1;
+    return emit({op,row,slot:receiver.slot});
   }
   while (peek().value !== 'return') {
     if (peek().value === 'defer') {
       take('defer');
       close(true);
-    } else if (peek().value === owner) {
+    } else if (resources.has(peek().value)) {
       close(false);
     } else if (peek().value === 'const') {
-      sequence('const','int');
-      const local = binding();
-      take('=');
-      locals.set(local,result());
-      take(';');
+      take('const');
+      if (peek().value === 'int') {
+        take('int');
+        const local = binding();
+        take('=');
+        locals.set(local,result());
+        take(';');
+      } else {
+        const id = typedOwner('Statement');
+        sequence('=',owner,'.','prepare_verify_blocking','(',')',';');
+        const child = acquire(id,root);
+        emit({op:'prepare_verify_blocking',slot:child.slot});
+      }
     } else fail('E_NATIVE_HANDLE_ESCAPE');
   }
   take('return');
@@ -2158,6 +2196,50 @@ function snapshotNativeBytes(input, limit = 16777216) {
   }
 }
 
+// Resource slots are host-only and never enter the scalar result array.
+// Remove a resource before invoking close. Even a throwing destructor
+// consumes the resource and must not prevent its parent from closing.
+async function executeNativeScope(policy,plan,input) {
+  const live = new Map();
+  const values = [];
+  const errors = [];
+  async function release(slot) {
+    const handle = live.get(slot);
+    live.delete(slot);
+    await handle.close();
+  }
+  try {
+    const needsStatements = plan.steps.some(step => step.op === 'prepare_verify_blocking');
+    live.set(0,await policy.openSession(needsStatements));
+    for (const [index,{op,row,slot}] of plan.steps.entries()) {
+      authorizeNativeMain(policy,plan);
+      if (op === 'prepare_verify_blocking') {
+        live.set(slot,await live.get(0).prepare());
+      } else if (op === 'close') {
+        await release(slot);
+      } else {
+        const receiver = live.get(slot);
+        const value = op === 'append_blocking'
+          ? await receiver.append(input) : await receiver.verify(values[row],input);
+        if (typeof value !== 'bigint' || BigInt.asIntN(64,value) !== value ||
+            (op === 'append_blocking' ? value <= 0n : value !== BigInt(input.length)))
+          throw new RangeError('E_NATIVE_RESULT');
+        values[index] = value;
+      }
+    }
+  } catch (error) {
+    errors.push(error);
+  } finally {
+    for (const slot of [...live.keys()].reverse()) {
+      try { await release(slot); }
+      catch (error) { errors.push(error); }
+    }
+  }
+  if (errors.length > 1) throw new AggregateError(errors,'E_NATIVE_CLEANUP');
+  if (errors.length) throw errors[0];
+  return values[plan.output];
+}
+
 export function compileNativeMain(source, policy) {
   const plan = lowerNativeMain(source, policy);
   return Object.freeze({async main(...args) {
@@ -2166,31 +2248,7 @@ export function compileNativeMain(source, policy) {
       if (typeof policy.openSession !== 'function') throw new Error('E_NATIVE_DENIED');
       if (args.length !== 1) throw new TypeError('E_NATIVE_BYTES');
       const input = snapshotNativeBytes(args[0],1048576);
-      const session = await policy.openSession();
-      let primary, failed = false;
-      try {
-        const values = [];
-        for (const {op,row} of plan.steps) {
-          authorizeNativeMain(policy,plan);
-          const value = op === 'append_blocking'
-            ? await session.append(input) : await session.verify(values[row],input);
-          if (typeof value !== 'bigint' || BigInt.asIntN(64,value) !== value ||
-              (op === 'append_blocking' ? value <= 0n : value !== BigInt(input.length)))
-            throw new RangeError('E_NATIVE_RESULT');
-          values.push(value);
-        }
-        return values[plan.output];
-      } catch (error) {
-        failed = true;
-        primary = error;
-        throw error;
-      } finally {
-        try { await session.close(); }
-        catch (cleanup) {
-          if (failed) throw new AggregateError([primary,cleanup],'E_NATIVE_CLEANUP');
-          throw cleanup;
-        }
-      }
+      return executeNativeScope(policy,plan,input);
     }
     const bytes = plan.signature === 'bytes->i64';
     if (bytes && args.length !== 1) throw new TypeError('E_NATIVE_BYTES');
