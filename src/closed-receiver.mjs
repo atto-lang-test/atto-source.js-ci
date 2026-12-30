@@ -8,6 +8,7 @@ export function lowerClosedReceiver(p,fail) {
   const start=ts[10]?.value==='pub'?11:10;
   if (!['(','mut','self',')','('].every((v,i)=>ts[start+1+i]?.value===v)) return ts;
 
+  if(ts.some(t=>!['id','sym','int','eof'].includes(t.kind))) fail('unsupported receiver token');
   const expect=(...words)=>words.forEach(w=>p.expect(w));
   function name() {
     const id=p.classIdentifier();
