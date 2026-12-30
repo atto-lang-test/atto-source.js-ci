@@ -30,7 +30,11 @@ export class ReactiveError extends Error {
 const MAX_EFFECT_ROUNDS = 100;
 // Each compiled call owns a scheduler, so a host batch or effect cannot
 // defer guest work until after its scope has already been destroyed.
-export function create_reactive_runtime() {
+export function create_reactive_runtime({maxDepth = 128, maxVersion = Number.MAX_SAFE_INTEGER} = {}) {
+  if (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || maxDepth > 256 ||
+      !Number.isSafeInteger(maxVersion) || maxVersion < 1)
+    throw new RangeError('invalid reactive runtime limits');
+  let refreshDepth = 0;
   let tracking = null; // node currently collecting dependencies
   let computing = 0; // depth of computed evaluation
   let batchDepth = 0;
@@ -92,9 +96,33 @@ export function create_reactive_runtime() {
     return false;
   }
 
+  function equality({equals = Object.is} = {}) {
+    if (typeof equals !== 'function') throw new TypeError('expected equality function');
+    if (equals === Object.is) return equals;
+    return (before, after) => {
+      computing++;
+      try {
+        const same = untracked(() => equals(before, after));
+        if (typeof same !== 'boolean') {
+          try { Promise.prototype.then.call(same, undefined, () => {}); } catch {}
+          throw new TypeError('expected synchronous boolean equality');
+        }
+        return same;
+      } finally { computing--; }
+    };
+  }
+
+  function checkVersion(node) {
+    if (node.version >= maxVersion)
+      throw new ReactiveError('E_REACTIVE_VERSION', 'reactive version exhausted');
+  }
+
   function refresh(c) {
     if (c.evaluating) throw new ReactiveError('E_REACTIVE_CYCLE', 'computed depends on itself');
     if (c.initialized && !c.notified) return;
+    if (refreshDepth >= maxDepth)
+      throw new ReactiveError('E_REACTIVE_DEPTH', 'computed dependency depth exhausted');
+    refreshDepth++;
     c.evaluating = true;
     computing++;
     try {
@@ -102,16 +130,22 @@ export function create_reactive_runtime() {
         c.notified = false;
         return;
       }
-      const next = runTracked(c, c.fn);
-      if (!c.initialized || !Object.is(next, c.value)) {
-        c.value = next;
-        c.version++;
-      }
+      // Perform every fallible check before accepting the new subscriptions.
+      runTracked(c, () => {
+        const evaluate = c.fn;
+        const next = evaluate();
+        if (!c.initialized || !c.same(c.value, next)) {
+          checkVersion(c);
+          c.value = next;
+          c.version++;
+        }
+      });
       c.initialized = true;
       c.notified = false;
     } finally {
       computing--;
       c.evaluating = false;
+      refreshDepth--;
     }
   }
 
@@ -158,7 +192,8 @@ export function create_reactive_runtime() {
   }
 
   // The views restrict cell operations. Object payloads retain JS identity.
-  function signal(initial) {
+  function signal(initial, options) {
+    const same = equality(options);
     const node = { kind: 'signal', value: initial, version: 0, observers: new Set() };
     function get() {
       track(node);
@@ -166,9 +201,8 @@ export function create_reactive_runtime() {
     }
     function set(next) {
       if (computing > 0) throw new ReactiveError('E_REACTIVE_WRITE_IN_COMPUTED', 'computed values must be pure');
-      if (Object.is(next, node.value)) return;
-      if (node.version === Number.MAX_SAFE_INTEGER)
-        throw new ReactiveError('E_REACTIVE_VERSION', 'signal version exhausted');
+      if (same(node.value, next)) return;
+      checkVersion(node);
       node.value = next;
       node.version++;
       notify(node);
@@ -298,9 +332,9 @@ export function create_reactive_runtime() {
     });
   }
 
-  function computed(fn) {
+  function computed(fn, options) {
     const node = {
-      kind: 'computed', fn, value: undefined, version: 0, initialized: false,
+      kind: 'computed', same: equality(options), fn, value: undefined, version: 0, initialized: false,
       notified: false, evaluating: false, sources: new Map(), observers: new Set(),
     };
     return Object.freeze({
@@ -322,6 +356,8 @@ export function create_reactive_runtime() {
 
   function registerEffect(fn, internalWait) {
     if (computing) throw new ReactiveError('E_REACTIVE_EFFECT_IN_COMPUTED', 'cannot subscribe in a pure computation');
+    if (effectSeq >= Number.MAX_SAFE_INTEGER)
+      throw new ReactiveError('E_REACTIVE_SEQUENCE', 'effect registration sequence exhausted');
     const node = { kind: 'effect', fn, sources: new Map(), cleanup: undefined, disposed: false, seq: effectSeq++ };
     batchDepth++;
     try {

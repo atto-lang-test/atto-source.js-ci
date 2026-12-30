@@ -35,6 +35,21 @@ export function emitReactiveInt(tokens, CompileError) {
     if (!b || !b[access]) fail('missing ' + access + ' capability for ' + key);
     return b;
   }
+  function stringValue() {
+    if (tokens[i]?.kind === 'string') {
+      const raw = tokens[i++].value.raw.slice(1, -1);
+      if (/\\[^nrt"'\\]|[\r\n\u0085\u2028\u2029]/u.test(raw.replace(/\\\\/g, '')))
+        fail('unsupported reactive string escape');
+      const value = raw.replace(/\\([nrt"'\\])/gu, (_, c) =>
+        c === 'n' ? '\n' : c === 'r' ? '\r' : c === 't' ? '\t' : c);
+      if (new TextEncoder().encode(value).length > 4096) fail('string byte limit');
+      return JSON.stringify(value);
+    }
+    const b = lookup(name(), 'read');
+    if (!b.text) fail('expected string');
+    take('.', 'get', '(', ')');
+    return b.id + '.get()';
+  }
   function booleanValue() {
     if (at('true') || at('false')) return tokens[i++].value;
     const b = lookup(name(), 'read');
@@ -69,7 +84,7 @@ export function emitReactiveInt(tokens, CompileError) {
       if (key === parameter) value = 'v';
       else {
         const b = lookup(key, 'read');
-        if (b.boolean) fail('expected int');
+        if (b.boolean || b.text) fail('expected int');
         take('.');
         const method = name();
         if (method !== 'get' && !(method === 'peek' && b.cell)) fail('invalid read');
@@ -91,11 +106,11 @@ export function emitReactiveInt(tokens, CompileError) {
     take('.');
     if (at('set')) {
       take('set','(');
-      const arg = b.boolean ? booleanValue() : expression();
+      const arg = b.text ? stringValue() : b.boolean ? booleanValue() : expression();
       take(')', ';');
       return b.id + '.set(' + arg + ');';
     }
-    if (!allowUpdate || !b.read || b.boolean) fail('expected set');
+    if (!allowUpdate || !b.read || b.boolean || b.text) fail('expected set');
     take('update','(','|');
     const param = name();
     take('|','->');
@@ -132,24 +147,39 @@ export function emitReactiveInt(tokens, CompileError) {
     const key = name();
     if (bindings.has(key)) fail('duplicate binding');
     if (bindings.size >= 64) fail('binding limit');
+    let annotation;
+    if (at(':')) {
+      take(':');
+      if (tokens[i]?.kind !== 'id') fail('expected reactive type');
+      annotation = tokens[i++].value;
+      if (annotation !== 'Effect') {
+        take('<');
+        if (tokens[i]?.kind !== 'id') fail('expected payload type');
+        annotation += '<' + tokens[i++].value + '>';
+        take('>');
+      }
+    }
     take('=');
     const id = 'b' + bindings.size;
     const effect = at('Effect');
-    let init, boolean = false, read = false, write = false, cell = false;
+    let init, text = false, boolean = false, read = false, write = false, cell = false;
     if (at('Signal') || at('Computed')) {
       cell = at('Signal');
       i++;
       take('<');
       boolean = at('bool');
-      take(boolean ? 'bool' : 'int','>','(');
+      text = cell && at('string');
+      take(text ? 'string' : boolean ? 'bool' : 'int','>','(');
       if (!cell) take('|','|','->');
       let value;
       if (boolean && !cell) {
-        const left = expression();
+        const input = bindings.get(tokens[i]?.value);
+        const operand = input?.text ? stringValue : input?.boolean ? booleanValue : expression;
+        const left = operand();
         take('eq');
-        value = '(' + left + ' === ' + expression() + ')';
+        value = '(' + left + ' === ' + operand() + ')';
       } else {
-        value = boolean ? booleanValue() : (!cell && at('{') ? conditional() : expression());
+        value = text ? stringValue() : boolean ? booleanValue() : (!cell && at('{') ? conditional() : expression());
       }
       init = (cell ? 'signal(' : 'computed(() => ') + value + ')';
       read = true;
@@ -167,12 +197,19 @@ export function emitReactiveInt(tokens, CompileError) {
       const b = lookup(source, 'cell');
       if (!b.read || !b.write) fail('cannot upgrade a view');
       boolean = b.boolean;
+      text = b.text;
       cell = true;
       init = b.id + '.' + tokens[i++].value + '()';
       take('(');
     }
     take(')', ';');
-    bindings.set(key, {id, read, write, cell, boolean, effect});
+    if (annotation !== undefined) {
+      const kind = !cell ? 'Computed' : !read ? 'WriteSignal' : !write ? 'ReadSignal' : 'Signal';
+      const payload = text ? 'string' : boolean ? 'bool' : 'int';
+      const actual = effect ? 'Effect' : kind + '<' + payload + '>';
+      if (actual !== annotation) fail('reactive capability or payload mismatch');
+    }
+    bindings.set(key, {id, read, write, cell, boolean, text, effect});
     code.push('    const ' + id + ' = ' + init + ';');
   }
   take('return');

@@ -228,3 +228,131 @@ test('scoped observers and waits require a readable source from their own schedu
   foreign.set(2);
   assert.deepEqual(log, [1]);
 });
+
+test('typed text views retain exact capability and literal equality', async () => {
+  const guest = await readFile(new URL('fixtures/reactive-text.atto', import.meta.url), 'utf8');
+  const write = 'writer.set("listo ✓");';
+  assert.deepEqual(await run(guest), [42n,42n]);
+  assert.deepEqual(await run(guest.replace(write, '')), [7n,7n]);
+  assert.deepEqual(await run(guest.replace(write, write + ' result.set(9); ' + write)), [9n,9n]);
+  assert.deepEqual(await run(guest.replaceAll('listo ✓', 'go\\nnow')), [42n,42n]);
+  for (const [from, to] of [
+    ['ReadSignal<string>', 'Signal<string>'], ['WriteSignal<string>', 'ReadSignal<string>'],
+    ['ReadSignal<string>', 'ReadSignal<int>'], ['sync: Effect','sync: Signal<int>'],
+    ['ready: Computed<bool>', 'ready: Signal<bool>'], ['reader.get','writer.get'],
+    ['writer.set','reader.set'], [write,'writer.set(1);'], ['eq "listo ✓"', 'eq 0'],
+    ['return result.get', 'return reader.get'], ['"waiting"', '"' + 'é'.repeat(2049) + '"'],
+    ['reader.get() eq "listo ✓"', 'status.set("listo ✓")'],
+  ]) {
+    assert.ok(guest.includes(from));
+    assert.throws(() => compile(guest.replace(from,to)), CompileError);
+  }
+});
+
+test('custom equality preserves the prior representative and cannot write or track', () => {
+  const noise = signal(0), log = [];
+  const initial = {id: 1};
+  const x = signal(initial, {equals: (a,b) => a.id === b.id});
+  const value = computed(() => x.get().id, {equals: (a,b) => {
+    noise.get();
+    return a % 2 === b % 2;
+  }});
+  const off = effect(() => log.push(value.get()));
+  x.set({id: 1});
+  assert.equal(x.get(), initial);
+  assert.equal(x.version(), 0);
+  x.set({id: 3});
+  noise.set(1);
+  x.set({id: 4});
+  off();
+  assert.deepEqual(log, [1,4]);
+  const blocked = signal(1, {equals: () => noise.set(2)});
+  assert.throws(() => blocked.set(2), {code:'E_REACTIVE_WRITE_IN_COMPUTED'});
+  assert.equal(blocked.get(), 1);
+  assert.equal(noise.get(), 1);
+  const invalid = signal(1, {equals: async () => true});
+  assert.throws(() => invalid.set(2), TypeError);
+  assert.equal(invalid.version(), 0);
+});
+
+test('failed comparator and a conditional cycle can recover without a stale read', () => {
+  const x = signal(1);
+  let fail = true;
+  const c = computed(() => x.get(), {equals: (a,b) => {
+    if (fail) throw Error('comparison failed');
+    return a === b;
+  }});
+  assert.equal(c.get(), 1);
+  x.set(2);
+  assert.throws(c.get, /comparison failed/);
+  assert.throws(c.get, /comparison failed/);
+  fail = false;
+  assert.equal(c.get(), 2);
+  const flag = signal(false);
+  const left = computed(() => flag.get() ? right.get() : x.get());
+  const right = computed(() => left.get() + 1);
+  assert.equal(right.get(), 3);
+  flag.set(true);
+  assert.throws(right.get, {code:'E_REACTIVE_CYCLE'});
+  flag.set(false);
+  x.set(3);
+  assert.equal(right.get(), 4);
+});
+
+test('version and depth limits fail before publication and unwind the scheduler', () => {
+  const rt = create_reactive_runtime({maxVersion: 2, maxDepth: 3});
+  const s = rt.signal(0), doubled = rt.computed(() => s.get()*2);
+  assert.equal(doubled.get(),0);
+  s.set(1);
+  assert.equal(doubled.get(),2);
+  s.set(2);
+  assert.throws(doubled.get, {code:'E_REACTIVE_VERSION'});
+  assert.throws(doubled.get, {code:'E_REACTIVE_VERSION'});
+  s.set(2);
+  assert.throws(() => s.set(3), {code:'E_REACTIVE_VERSION'});
+  assert.equal(s.get(),2);
+  let chain = rt.computed(() => 1);
+  for (let i=0; i<3; i++) {
+    const prev = chain;
+    chain = rt.computed(() => prev.get());
+  }
+  assert.throws(chain.get, {code:'E_REACTIVE_DEPTH'});
+  assert.equal(rt.computed(() => 7).get(),7);
+});
+
+test('bounded refresh histories agree with an independent value and version model', () => {
+  // All five-step histories of unchanged, changed, failed and retried reads.
+  for (let bits = 0; bits < 1024; bits++) {
+    const rt = create_reactive_runtime({maxVersion: 3});
+    const input = rt.signal(0);
+    let compareFails = false;
+    const c = rt.computed(() => input.get(), {equals: (a,b) => {
+      if (compareFails) throw Error('compare failed');
+      return a === b;
+    }});
+    assert.equal(c.get(), 0);
+    let source = 0, sourceVersion = 0, cached = 0, version = 1, pending = false;
+    for (let step=0; step<5; step++) {
+      const choice = (bits >> (step*2)) & 3;
+      compareFails = choice === 2;
+      const next = choice === 3 ? source : choice === 2 ? 1-source : choice;
+      if (source !== next && sourceVersion === 3) {
+        assert.throws(() => input.set(next), {code:'E_REACTIVE_VERSION'});
+      } else {
+        input.set(next);
+        if (source !== next) { source = next; sourceVersion++; pending = true; }
+      }
+      assert.equal(input.version(),sourceVersion);
+      assert.equal(input.get(),source);
+      if (pending && compareFails) assert.throws(c.get, /compare failed/);
+      else if (pending && source !== cached && version === 3)
+        assert.throws(c.get, {code:'E_REACTIVE_VERSION'});
+      else {
+        if (source !== cached) version++;
+        pending = false;
+        cached = source;
+        assert.equal(c.get(),cached);
+      }
+    }
+  }
+});
