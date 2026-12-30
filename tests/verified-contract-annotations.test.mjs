@@ -23,7 +23,9 @@ test('annotation postconditions use ordinary bounded prover',async()=>{
   const guest=await import('data:text/javascript;base64,'+Buffer.from(esm).toString('base64'));
   assert.equal(guest.main(),42n);
   assert.throws(()=>compileProgramV2(source(a.replace('<= 84','<= 1'),k,o,c,2)),/E_REFINEMENT_POSTCONDITION:/);
-  assert.throws(()=>compileVerifiedStrict(source(a,k,o,c,2)),/E_VERIFY_UNSUPPORTED:/);
+  // The strict verifier now proves postconditions too: same answer as keywords.
+  assert.equal(compileVerifiedStrict(source(a,k,o,c,2)),compileVerifiedStrict(source('','requires x >= 1 requires x <= 42 ensures result <= 84',o,c,2)));
+  assert.throws(()=>compileVerifiedStrict(source(a.replace('<= 84','<= 1'),k,o,c,2)),/E_REFINEMENT_POSTCONDITION:/);
  }
 });
 test('invalid bounded annotation predicates and budget fail closed',()=>{
