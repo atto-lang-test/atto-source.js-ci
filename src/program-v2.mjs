@@ -4511,6 +4511,11 @@ function resolveProgram(parsed, indexLocals) {
       case 'if': return {kind:'if',condition:resolve(expr.condition,owner,depth+1,bindings),
         yes:resolve(expr.yes,owner,depth+1,bindings),no:resolve(expr.no,owner,depth+1,bindings)};
       case 'call': {
+        // A bare call cannot skip a lexical value to reach the receiver.
+        // Explicit self calls already have their own node and remain valid.
+        if(owner.ownerKind==='method'&&expr.qualifier===null&&
+           (owner.params.includes(expr.name)||bindings.some(b=>b.name===expr.name)))
+          fail('shadowed method target: '+expr.name+' is a local value');
         const local=bindings.findLast(b=>b.name===expr.qualifier);
         const invocationMember=expr.qualifier!==null&&['call','apply'].includes(expr.name);
         if(expr.applyFactory&&(owner.params.includes(expr.applyFactory)||
