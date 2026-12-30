@@ -32,9 +32,10 @@ export function compileBoundedFP64(source) {
   if(!probe)need('main');
   need('(');
   let selector;
+  const reserved=new Set(['_','pub','fnc','return','val','if','then','fi','else','let','const','true','false','for','while','int','float','void','eq','neq']);
   if(probe){
     need('int');
-    if(peek()?.kind!=='id'||peek().value==='_')fail('E_RESERVED');
+    if(peek()?.kind!=='id'||reserved.has(peek().value))fail('E_RESERVED');
     selector=tokens[pos++].value;
   }
   need(')');
@@ -42,7 +43,7 @@ export function compileBoundedFP64(source) {
   for(const word of ['int','{','val','Array','<','float','>'])need(word);
   if(peek()?.kind!=='id')fail();
   const owner=tokens[pos++].value;
-  if(['_','pub','fnc','return','val','if','then','fi','else','let','const','true','false','for','while','int','float','void','eq','neq'].includes(owner))fail('E_RESERVED');
+  if(reserved.has(owner))fail('E_RESERVED');
   need('=');need('[');
   if(owner===selector)fail('E_RESERVED');
   const cells=[];
