@@ -13,3 +13,11 @@ test('reject unsupported forms before code publication',()=>{
     assert.throws(()=>compileBoundedFP64(fixture(bad)));
   assert.throws(()=>compileBoundedFP64(fixture('')+' fnc other(): int {return 1;}'));
 });
+test('one signed runtime argument, independent invocations',async()=>{
+  const src='pub fnc probe(int i): int { val Array<float> x = [2.0,3.0]; x[i] = x.get(i) * 2.0; if x[0] eq 4.0 then return 4; fi return 6; }';
+  const {probe}=await import('data:text/javascript,'+encodeURIComponent(compileBoundedFP64(src)));
+  assert.equal(probe(0n),4n);
+  assert.equal(probe(1n),6n);
+  for(const bad of [-1n,2n,4294967296n])assert.throws(()=>probe(bad),RangeError);
+  for(const bad of ['return','x','_'])assert.throws(()=>compileBoundedFP64(src.replace('int i','int '+bad)),/E_RESERVED/);
+});
