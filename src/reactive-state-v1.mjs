@@ -285,9 +285,14 @@ export function create_reactive_runtime({maxDepth = 128, maxVersion = Number.MAX
 
   // Own subscriptions and outstanding waits for one component or actor turn owner.
   function reactive_scope() {
+    return makeScope(null, 0);
+  }
+
+  function makeScope(parent, depth) {
     const owned = new Set();
     const controller = new AbortController();
     function check() {
+      if (parent) parent.check();
       if (controller.signal.aborted) throw new ReactiveError('E_REACTIVE_DISPOSED', 'scope already disposed');
     }
     function localSource(source) {
@@ -295,21 +300,29 @@ export function create_reactive_runtime({maxDepth = 128, maxVersion = Number.MAX
         throw new ReactiveError('E_REACTIVE_OWNER', 'expected a local readable signal');
       return source;
     }
-    function own(start) {
+    const owner = {owned, check};
+    function scopedEffect(fn) {
       check();
-      const dispose = start();
-      if (controller.signal.aborted) dispose();
-      else owned.add(dispose);
-      return () => {
-        if (!owned.has(dispose)) return;
-        checkDisposal();
-        owned.delete(dispose);
-        dispose();
-      };
+      return registerEffect(fn, false, owner);
     }
-    return Object.freeze({
-      effect: fn => own(() => effect(fn)),
-      subscribe: (source, fn) => own(() => localSource(source).subscribe(fn)),
+    const scope = Object.freeze({
+      child() {
+        check();
+        if (computing) throw new ReactiveError('E_REACTIVE_EFFECT_IN_COMPUTED', 'cannot create a child during evaluation');
+        if (depth >= 64) throw new ReactiveError('E_REACTIVE_DEPTH', 'scope nesting limit');
+        const child = makeScope(owner, depth + 1);
+        owned.add(child.dispose);
+        return child;
+      },
+      effect: scopedEffect,
+      subscribe(source, fn) {
+        check();
+        const local = localSource(source);
+        return scopedEffect(() => {
+          const value = local.get();
+          untracked(() => fn(value));
+        });
+      },
       wait_until(source, predicate) {
         check();
         return localSource(source).wait_until(predicate, { signal: controller.signal });
@@ -317,6 +330,7 @@ export function create_reactive_runtime({maxDepth = 128, maxVersion = Number.MAX
       dispose() {
         if (controller.signal.aborted) return;
         checkDisposal();
+        parent?.owned.delete(scope.dispose);
         const failures = [];
         try {
           batch(() => {
@@ -330,6 +344,7 @@ export function create_reactive_runtime({maxDepth = 128, maxVersion = Number.MAX
         if (failures.length) throw new AggregateError(failures, 'reactive scope cleanup failed');
       },
     });
+    return scope;
   }
 
   function computed(fn, options) {
@@ -354,11 +369,14 @@ export function create_reactive_runtime({maxDepth = 128, maxVersion = Number.MAX
     return registerEffect(fn, false);
   }
 
-  function registerEffect(fn, internalWait) {
+  function registerEffect(fn, internalWait, owner = null) {
     if (computing) throw new ReactiveError('E_REACTIVE_EFFECT_IN_COMPUTED', 'cannot subscribe in a pure computation');
     if (effectSeq >= Number.MAX_SAFE_INTEGER)
       throw new ReactiveError('E_REACTIVE_SEQUENCE', 'effect registration sequence exhausted');
     const node = { kind: 'effect', fn, sources: new Map(), cleanup: undefined, disposed: false, seq: effectSeq++ };
+    // Install the disposer before invoking user code. Initial callbacks
+    // can synchronously close an ancestor or install nested effects.
+    owner?.owned.add(dispose);
     batchDepth++;
     try {
       runEffect(node);
@@ -366,6 +384,7 @@ export function create_reactive_runtime({maxDepth = 128, maxVersion = Number.MAX
       try { flush(); } catch (error) { batchDepth++; throw error; }
     } catch (error) {
       batchDepth--;
+      owner?.owned.delete(dispose);
       node.disposed = true;
       pending.delete(node);
       unsubscribe(node);
@@ -378,16 +397,22 @@ export function create_reactive_runtime({maxDepth = 128, maxVersion = Number.MAX
       if (failures.length > 1) throw new AggregateError(failures, 'reactive setup failed');
       throw error;
     }
-    return function dispose() {
+    return dispose;
+    function dispose() {
       if (node.disposed) return;
       // Abort may fire synchronously from a wait predicate. Only the private
       // waiter, which has no user cleanup, may detach during evaluation.
       if (!internalWait) checkDisposal();
+      owner?.owned.delete(dispose);
       node.disposed = true;
       pending.delete(node);
       unsubscribe(node);
-      if (typeof node.cleanup === 'function') untracked(node.cleanup);
-    };
+      const cleanup = node.cleanup;
+      node.cleanup = undefined;
+      node.sources.clear();
+      node.fn = undefined;
+      if (typeof cleanup === 'function') untracked(cleanup);
+    }
   }
 
   /** Group writes: effects run once, after the outermost batch. */

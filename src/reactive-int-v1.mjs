@@ -129,9 +129,11 @@ export function emitReactiveInt(tokens, CompileError) {
       return;
     }
     if (tokens[i + 2]?.value === 'dispose') {
-      const handle = lookup(name(), 'effect');
+      const handle = bindings.get(name());
+      if (!handle || !(handle.effect || handle.isScope)) fail('expected scope or effect');
       take('.', 'dispose', '(', ')', ';');
-      code.push('    ' + handle.id + '();');
+      if (handle.isScope) handle.closed = true;
+      code.push('    ' + handle.id + (handle.isScope ? '.dispose();' : '();'));
       return;
     }
     code.push('    ' + mutation(true));
@@ -152,7 +154,7 @@ export function emitReactiveInt(tokens, CompileError) {
       take(':');
       if (tokens[i]?.kind !== 'id') fail('expected reactive type');
       annotation = tokens[i++].value;
-      if (annotation !== 'Effect') {
+      if (annotation !== 'Effect' && annotation !== 'ReactiveScope') {
         take('<');
         if (tokens[i]?.kind !== 'id') fail('expected payload type');
         annotation += '<' + tokens[i++].value + '>';
@@ -161,9 +163,23 @@ export function emitReactiveInt(tokens, CompileError) {
     }
     take('=');
     const id = 'b' + bindings.size;
-    const effect = at('Effect');
+    let owner;
+    if (bindings.get(tokens[i]?.value)?.isScope) {
+      owner = bindings.get(name());
+      for (let p = owner; p; p = p.owner) {
+        if (p.closed) fail('scope already disposed');
+      }
+      take('.');
+      if (!at('child') && !at('effect')) fail('unsupported scope operation');
+    }
+    const isScope = owner ? at('child') : at('ReactiveScope');
+    const effect = owner ? at('effect') : at('Effect');
+    const target = owner ? owner.id : 'scope';
     let init, text = false, boolean = false, read = false, write = false, cell = false;
-    if (at('Signal') || at('Computed')) {
+    if (isScope) {
+      take(owner ? 'child' : 'ReactiveScope', '(');
+      init = target + '.child()';
+    } else if (at('Signal') || at('Computed')) {
       cell = at('Signal');
       i++;
       take('<');
@@ -184,9 +200,9 @@ export function emitReactiveInt(tokens, CompileError) {
       init = (cell ? 'signal(' : 'computed(() => ') + value + ')';
       read = true;
       write = cell;
-    } else if (at('Effect')) {
-      take('Effect','(','|','|','->','{');
-      init = 'scope.effect(() => { ' + mutation(false) + ' })';
+    } else if (effect) {
+      take(owner ? 'effect' : 'Effect','(','|','|','->','{');
+      init = target + '.effect(() => { ' + mutation(false) + ' })';
       take('}');
     } else {
       const source = name();
@@ -206,10 +222,10 @@ export function emitReactiveInt(tokens, CompileError) {
     if (annotation !== undefined) {
       const kind = !cell ? 'Computed' : !read ? 'WriteSignal' : !write ? 'ReadSignal' : 'Signal';
       const payload = text ? 'string' : boolean ? 'bool' : 'int';
-      const actual = effect ? 'Effect' : kind + '<' + payload + '>';
+      const actual = isScope ? 'ReactiveScope' : effect ? 'Effect' : kind + '<' + payload + '>';
       if (actual !== annotation) fail('reactive capability or payload mismatch');
     }
-    bindings.set(key, {id, read, write, cell, boolean, text, effect});
+    bindings.set(key, {id, read, write, cell, boolean, text, effect, isScope, owner});
     code.push('    const ' + id + ' = ' + init + ';');
   }
   take('return');

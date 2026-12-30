@@ -356,3 +356,20 @@ test('bounded refresh histories agree with an independent value and version mode
     }
   }
 });
+
+test('disposing an owned subtree cancels queued work and keeps siblings live', async () => {
+  const guest = await readFile(new URL('fixtures/reactive-scope.atto', import.meta.url), 'utf8');
+  const other = guest.replace('return result.get();', 'return other.get();');
+  assert.deepEqual(await run(guest), [42n,42n]);
+  assert.deepEqual(await run(other), [12n,12n]);
+  assert.deepEqual(await run(other.replace('child.dispose();','parent.dispose();')), [4n,4n]);
+  assert.deepEqual(await run(guest.replace('child.dispose();','sibling.dispose();')), [12n,12n]);
+  assert.deepEqual(await run(guest.replace('child.dispose();','child.dispose(); leaf.dispose(); sync.dispose();')), [42n,42n]);
+  for (const [from,to] of [
+    ['return result', 'const late = leaf.child(); return result'],
+    ['parent: ReactiveScope', 'parent: Effect'],
+    ['sync: Effect', 'sync: ReactiveScope'],
+    ['return result', 'return child'],
+    ['child.dispose();', 'child.dispose(1);'],
+  ]) assert.throws(() => compile(guest.replace(from,to)), CompileError);
+});
