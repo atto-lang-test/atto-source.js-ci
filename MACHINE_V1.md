@@ -18,6 +18,8 @@ common-source checkout. Use Node 22 or later on Linux.
 dir="$COMMON/shared/state_machine_v1"
 g++ -std=c++20 -Wall -Wextra -Werror "$dir/portable.cpp" -o "$dir/emit"
 node --test tests/machine-v1.test.mjs
+python3 -O tests/machine-v1-suite.py "$dir" "$dir/emit"
+# Optional separate-process compiler driver
 python3 -O "$dir/target_test.py" js node tests/emit-machine-v1.mjs "$dir/emit"
 ```
 
