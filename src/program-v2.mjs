@@ -15,6 +15,7 @@ import {missingBangKeywordSeparator} from './bang-keyword-separator.mjs';
 import {validLocalString,validateProgramIRV2,PROGRAM_IR_VERSION,PROGRAM_IR_DIALECT,PROGRAM_IR_INT_MODEL} from './program-ir-v2.mjs';
 import {TESTING_SCALAR_SOURCE, TESTING_SCALAR_EXPORTS} from './compiler-owned-testing-scalar.mjs';
 import {rejectExecutionDomains} from './execution-domain-admission.mjs';
+import {checkSession} from './protocol-session.mjs';
 import {rejectUnsupportedHttpActors} from './http-actor-admission.mjs';
 import {isCoreConstructor,isProtectedPreludeIdentity,coreVariantPattern} from './automatic-prelude.mjs';
 import {coreBooleanIntrinsic,isCoreBooleanUnit} from './core-boolean-intrinsics.mjs';
@@ -5694,6 +5695,7 @@ function admitUnusedRefinementsBeforeCheckedUnwrap(tokens){
 
 export function compileToProgramIRV2(source, options) {
   const sourceTokens=tokenize(source,false,false,options?.stdout===true,true,true);
+  checkSession(sourceTokens,fail);
   const tokens=lowerContextualScalar(sourceTokens,fail,GENERATOR_RESERVED,isProtectedPreludeIdentity,MAX_TOKENS);
   rejectExecutionDomains(tokens,fail,{inlineScalarTasks:true});
   rejectUnsupportedHttpActors(tokens,fail);
@@ -5731,6 +5733,7 @@ export function compileToProgramIRV2(source, options) {
  // An unverified ordinary source path must never be used as a fallback.
 export function compileVerifiedStrict(source) {
   const tokens=tokenize(source);
+  checkSession(tokens,fail);
   rejectExecutionDomains(tokens,fail);
   rejectUnsupportedHttpActors(tokens,fail);
   rejectUnsupportedStaticSelect(tokens);
