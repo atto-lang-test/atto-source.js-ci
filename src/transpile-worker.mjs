@@ -1,4 +1,6 @@
-import {compile_actor_state_counter} from './actor-state-counter.mjs';
+import {lowerOwnedRegion} from './rir2-core.mjs';
+import {memorySlot,groupHandler} from './actor-memory-group.mjs';
+import {compile_actor_state_counter,frameGuard} from './actor-state-counter.mjs';
 import {missingBangKeywordSeparator} from './bang-keyword-separator.mjs';
 import {preflightCoreFutureOwnership} from './core-future-ownership.mjs';
 import { transpile_result_int_parse_tokens } from './result-int-parse-compiler.mjs';
@@ -22,13 +24,19 @@ function checked_decimal(token, ceiling=INT_MAX) {
     throw new TranspileError('E_INT_OVERFLOW');
   return BigInt(significant);
 }
-function tokenize(source) {
+function tokenize(source,positions) {
   const tokens = [];
   let i=0;
   while (i < source.length) {
     const tail = source.slice(i);
     const match = /^(?:[\s\u0085]+|\/\/[^\r\n\u0085\u2028\u2029]*|\/\*[\s\S]*?\*\/)/.exec(tail);
     if (match) { i += match[0].length; continue; }
+    if (tail[0] === '@' && /^@Actor(?:Lifetime)?FrameBudget\b/.test(tail)) {
+      if (tokens.push('@') > MAX_TOKENS) throw new TranspileError('E_TOKEN_LIMIT');
+      i++;
+      continue;
+    }
+    if(positions) positions[tokens.length]=i;
     const contextualWord = /^[A-Za-z_][A-Za-z_0-9]*/.exec(tail)?.[0];
     if (contextualWord && missingBangKeywordSeparator(contextualWord, tail.slice(contextualWord.length)))
       throw new TranspileError('E_BANG_KEYWORD_WHITESPACE');
@@ -62,7 +70,7 @@ function tokenize(source) {
       i+=bang[0].length;
       continue;
     }
-    const token = /^(?:"(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|[^"\\\x00-\x1f])*"|->|<<<|>>>|<<|>>|\^\^=|\^\^|&&|\|\||==|!=|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[(){}:;,+*\-.=<>?^&|])/.exec(tail);
+    const token = /^(?:"(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|[^"\\\x00-\x1f])*"|->|<-|@|<<<|>>>|<<|>>|\^\^=|\^\^|&&|\|\||==|!=|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[(){}:;,+*\-.=<>?^&|])/.exec(tail);
     if (!token) throw new TranspileError('E_UNSUPPORTED_TOKEN');
     tokens.push(token[0]);
     if (tokens.length > MAX_TOKENS) throw new TranspileError('E_TOKEN_LIMIT');
@@ -158,7 +166,31 @@ function preflight_worker_future_formals(tokens){
   // Preserve the previous no-ownership-token behavior outside this preflight.
   if(tokens.includes('!'))throw new TranspileError('E_UNSUPPORTED_TOKEN');
 }
-function checked_tokens(source) {
+// Same bounds as LLVM. A scalar Worker has one receiver frame, so every
+// positive depth admits that frame. Unspecified lifetime is unlimited.
+function actorPolicy(tokens) {
+  if (tokens[0] !== '@') return {tokens};
+  const seen = new Set();
+  let depth = 16, lifetime, i = 0;
+  while (tokens[i] === '@') {
+    const attribute = tokens[++i];
+    const cumulative = attribute === 'ActorLifetimeFrameBudget';
+    const value = tokens[i + 2];
+    if ((!cumulative && attribute !== 'ActorFrameBudget') || seen.has(attribute) ||
+        tokens[i + 1] !== '(' || !/^[0-9]{1,2}$/.test(value ?? '') || tokens[i + 3] !== ')' ||
+        (cumulative ? +value < 1 || +value > 64 : +value > 16))
+      throw new TranspileError('E_ACTOR_FRAME_BUDGET');
+    seen.add(attribute);
+    if (cumulative) lifetime = +value;
+    else depth = +value;
+    i += 4;
+  }
+  if (tokens[i] !== 'define' || tokens[i + (tokens[i+1] === 'serial' ? 2 : 1)] !== 'actor')
+    throw new TranspileError('E_ACTOR_FRAME_TARGET');
+  return {tokens:tokens.slice(i), limit:depth === 0 ? 0 : lifetime};
+}
+
+function checked_tokens(source,positions) {
   if (typeof source !== 'string' || new TextEncoder().encode(source).byteLength > MAX_SOURCE) throw new TranspileError('E_SOURCE_LIMIT');
   // Raw terminal controls and NUL must not be hidden in comments or
   // visually interfere with reviewing source code before compilation.
@@ -181,7 +213,7 @@ function checked_tokens(source) {
   // Trojan Source controls can reorder displayed source invisibly.
   if (/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(source))
     throw new TranspileError('E_BIDI_CONTROL');
-  const rawTokens=tokenize(source);
+  const rawTokens=tokenize(source,positions);
   if(rawTokens.some(t=>['pipe','rpipe','pipe!','rpipe!'].includes(t)))
     throw new TranspileError('E_UNSUPPORTED_CONTINUOUS_PIPE');
   if(rawTokens.includes('stop!'))throw new TranspileError('E_STOP_BACKEND_UNSUPPORTED');
@@ -198,12 +230,104 @@ function checked_tokens(source) {
   reject_unsupported_mutex_constructor(tokens);
   return tokens;
 }
-export function transpile_to_worker(source) {
-  const tokens=checked_tokens(source);
+// Explicit opt-in. Keep the default worker ABI and allocation cost unchanged.
+export function transpile_actor_group(source, {capacity = 64} = {}) {
+  const handler = groupHandler(capacity);
+  const {tokens,limit} = actorPolicy(checked_tokens(source));
+  if (tokens[0] !== 'define' || tokens[1] === 'enum')
+    throw new TranspileError('E_ACTOR_GROUP_UNSUPPORTED');
+  if (tokens.includes('<<') || tokens.includes('>>')) throw new TranspileError('E_IO_UNSUPPORTED');
+  const guest = tokens.includes('handle_state')
+    ? compile_actor_state_counter(tokens, code => { throw new TranspileError(code); }, true, limit)
+    : transpile_actor_tokens(tokens, true, limit);
+  return {...guest, guest_abi:'atto.js.actor-memory-group.v1', capacity,
+    module_source:guest.module_source + handler};
+}
+
+// Closed, nonescaping receiver. Only checked i64 data reaches scalar emission.
+function lower_impl(tokens) {
+  let i=0;
+  const fail=code=>{throw new TranspileError(code);};
+  const eat=t=>tokens[i]===t && (++i,true);
+  const need=(...ts)=>{for(const t of ts)if(!eat(t))fail('E_IMPL_SYNTAX');};
+  const name=()=>{
+    const n=tokens[i++];
+    if(!/^[a-z][a-z_0-9]*$/.test(n??'') ||
+       /^(self|pub|mtd|return|fnc|val|let|new|int|bool|true|false|impl|class|struct|define|declare|end|as|actor|init|constructor|mut|static|await|spawn|if|else|match|void)$/.test(n))
+      fail('E_IMPL_NAME');
+    return n;
+  };
+  const literal=()=>{
+    if(!/^[0-9]+$/.test(tokens[i]??''))fail('E_IMPL_INTEGER');
+    return checked_decimal(tokens[i++]).toString();
+  };
+  const valueType=eat('define');
+  if(valueType)need('struct');else need('declare','class');
+  const owner=tokens[i++];
+  if(!/^[A-Z][A-Za-z0-9_]*$/.test(owner??'') ||
+     /^(String|Int|Bool|ActorRef|Future|Option|Result|Map|Array)$/.test(owner))fail('E_IMPL_OWNER');
+  let field;
+  if(valueType){need('as','pub');field=name();need(':','int',';','end');}
+  else need(';');
+  const methods=new Map();
+  do {
+    need('impl');
+    if(!eat(owner))fail('E_IMPL_OWNER');
+    need('as');
+    do {
+      const visible=eat('pub');
+      need('mtd');
+      const method=name();
+      if(methods.has(method))fail('E_IMPL_DUPLICATE');
+      need('(',')',':','int','{','return');
+      let constant=null;
+      if(valueType && eat('self'))need('.',field);
+      else constant=literal();
+      need(';','}');
+      methods.set(method,{visible,constant});
+    } while(!eat('end'));
+  } while(tokens[i]==='impl');
+  need('pub','fnc','main','(',')',':','int','{','val');
+  const local=name();
+  need('=');
+  let initial;
+  if(valueType){need(owner,'{',field,':');initial=literal();need('}');}
+  else need('new',owner,'(',')');
+  need(';','return',local,'.');
+  const selected=methods.get(name());
+  if(!selected?.visible)fail('E_IMPL_INACCESSIBLE');
+  need('(',')',';','}');
+  if(i!==tokens.length)fail('E_IMPL_TRAILING');
+  return ['pub','fnc','main','(',')',':','int','{','return',selected.constant??initial,';','}'];
+}
+
+export function transpile_to_worker(source, {onWarning}={}) {
+  return compile_worker(source, false,onWarning);
+}
+
+// Build-time extraction only. The region starts after local initialization
+// and ends before return. Both surrounding operations are outside its proof.
+export function extract_rir1(source) {
+  return compile_worker(source, 1);
+}
+
+export function extract_rir2(source) {
+  return compile_worker(source, 2);
+}
+
+function compile_worker(source, extract, onWarning) {
+  const positions=[];
+  let {tokens,limit}=actorPolicy(checked_tokens(source,positions));
+  if (extract && (!['pub','fnc'].includes(tokens[0]) ||
+      tokens.some(t=>['impl','Result','match','parse'].includes(t))))
+    throw new TranspileError(extract===2 ? 'E_RIR2_UNSUPPORTED' : 'E_RIR1_UNSUPPORTED');
+  if(tokens.includes('impl') && ((tokens[0]==='declare' && tokens[1]==='class') ||
+      (tokens[0]==='define' && tokens[1]==='struct')))tokens=lower_impl(tokens);
   if(tokens.includes('<<')||tokens.includes('>>'))throw new TranspileError('E_IO_UNSUPPORTED');
   if(tokens[0]==='define'&&tokens.includes('handle_state'))
-    return compile_actor_state_counter(tokens,code=>{throw new TranspileError(code);});
-  if(tokens[0]==='define')return transpile_actor_tokens(tokens);
+    return compile_actor_state_counter(tokens,code=>{throw new TranspileError(code);},false,limit);
+  if(tokens[0]==='define'&&tokens[1]==='enum')return transpile_nominal_enum_actor_tokens(tokens);
+  if(tokens[0]==='define')return transpile_actor_tokens(tokens,false,limit);
   if(tokens.includes('Result')||tokens.includes('match')||tokens.includes('parse')) {
     try { return transpile_result_int_parse_tokens(tokens); }
     catch (error) {
@@ -226,7 +350,7 @@ export function transpile_to_worker(source) {
     for(let j=scopes.length-1;j>=0;j--)if(scopes[j].has(name))return scopes[j].get(name);
     throw new TranspileError('E_UNBOUND');
   };
-  const reserved=new Set(['let','val','int','bool','void','true','false','return','sync','task','do','if','then','else','fi','await','defer','new','match','spawn','end','fnc','pub','trap','throw','raise','panic','AND','OR','XOR','eq','!eq']);
+  const reserved=new Set(['let','val','set','mut','const','as','int','bool','void','true','false','return','sync','task','do','if','then','else','fi','await','defer','new','match','spawn','end','fnc','pub','trap','throw','raise','panic','AND','OR','XOR','eq','!eq']);
   const identifier=()=>{
     const n=tokens[i++];
     if(!/^[A-Za-z_][A-Za-z_0-9]*$/.test(n??'')||reserved.has(n))
@@ -292,6 +416,15 @@ export function transpile_to_worker(source) {
       left={kind:'boolop',op:'XOR',left:lhs,right:rhs,type:'bool'};
     }else if(/^[A-Za-z_][A-Za-z_0-9]*$/.test(peek()??'')&&!reserved.has(peek())){
       const slot=lookup(tokens[i++]);left={kind:'local',slot:slot.id,type:slot.type};
+      if(peek()==='.' && ['wrapping_add','wrapping_sub'].includes(tokens[i+1])){
+        i++;
+        const op=tokens[i++];
+        typed(left,'int');
+        expect('(');
+        const right=typed(parse_expression(0,depth+1),'int');
+        expect(')');
+        left={op,left,right,type:'int'};
+      }
     }else throw new TranspileError('E_UNSUPPORTED_EXPRESSION');
     while(Object.hasOwn(precedence,peek()) && precedence[peek()]>=min_prec){
       const prec=precedence[peek()];
@@ -320,21 +453,45 @@ export function transpile_to_worker(source) {
     if(depth>=MAX_DEPTH)throw new TranspileError('E_NESTING_LIMIT');
     const out=[];
     while(true){
-      if(peek()==='let'||peek()==='val'){
-        const mutable=tokens[i++]==='let';
-        const declared=['int','bool'].includes(peek())?tokens[i++]:null;
+      const scalar=t=>t==='int'||t==='bool';
+      if(['let','val','const','@'].includes(peek()) || scalar(peek())){
+        const kind=tokens[i++];
+        const mutable=kind==='let';
+        let declared=scalar(kind)?kind:null;
+        if(declared && peek()==='@') i++;
+        if(!scalar(kind) && peek()==='mut'){
+          if(kind==='val' && onWarning){
+            const lines=source.slice(0,positions[i]).split(/\r\n|[\r\n\u0085\u2028\u2029]/);
+            onWarning({severity:'warning',code:'redundant_mut',message:"'val' already implies mutable contents",
+              line:lines.length,column:lines.at(-1).length+1});
+          }
+          i++;
+        }
+        if(!declared && scalar(peek())) declared=tokens[i++];
         const name=identifier();
-        if(scopes.at(-1).has(name))throw new TranspileError('E_DUPLICATE_LOCAL');
+        if(!declared && (peek()===':'||peek()==='as')){
+          i++;
+          if(!scalar(peek())) fail_type();
+          declared=tokens[i++];
+        }
+        const previous=scopes.at(-1).get(name);
+        if(previous && !(mutable && previous.mutable))throw new TranspileError('E_DUPLICATE_LOCAL');
+        // Resolve a shadowing initializer before publishing its new physical slot.
         expect('=');const init=parse_expression(0,depth+1);expect(';');
         if(init.type==='void'||(declared!==null&&declared!==init.type))fail_type();
         const slot={id:next_slot++,type:init.type,mutable};
         scopes.at(-1).set(name,slot);out.push({kind:'bind',slot:slot.id,mutable,init});
-      }else if(tokens[i+1]==='='||tokens[i+1]==='^^='){
+      }else if(peek()==='set'||tokens[i+1]==='='||tokens[i+1]==='^^='){
+        const explicit=peek()==='set';
+        if(explicit)i++;
         const slot=lookup(identifier());
         if(!slot.mutable)throw new TranspileError('E_IMMUTABLE_ASSIGNMENT');
+        if(!explicit && peek()==='=')throw new TranspileError('E_EXPLICIT_SET_REQUIRED');
         const compound=peek()==='^^=';
         if(compound&&slot.type!=='int')fail_type();
-        expect(compound?'^^=':'=');
+        const transfer=peek()==='<-';
+        if(transfer && slot.type!=='int')fail_type();
+        expect(compound?'^^=':transfer?'<-':'=');
         const rhs=typed(parse_expression(0,depth+1),slot.type);expect(';');
         const value=compound?{op:'^^',left:{kind:'local',slot:slot.id,type:'int'},right:rhs,type:'int'}:rhs;
         out.push({kind:'set',slot:slot.id,value});
@@ -358,6 +515,44 @@ export function transpile_to_worker(source) {
   const ast=typed(parse_expression(),'int');
   expect(';');expect('}');
   if(i!==tokens.length)throw new TranspileError('E_TRAILING_SOURCE');
+  if (extract) {
+    const reject=()=>{throw new TranspileError(extract===2 ? 'E_RIR2_UNSUPPORTED' : 'E_RIR1_UNSUPPORTED');};
+    if ((extract===1 ? next_slot!==4 : next_slot<2 || next_slot>16) ||
+        preludes.length<=next_slot || preludes.length>next_slot+256 ||
+        ast.kind!=='local' || ast.type!=='int') reject();
+    const initial=preludes.slice(0,next_slot).map((step,i)=>{
+      if (step.kind!=='bind' || step.slot!==i || step.init.type!=='int') reject();
+      // The parser folds INT_MIN but keeps other negative literals as neg.
+      // Check signed range before bit projection, including -(INT_MIN).
+      const neg=step.init.op==='neg';
+      const literal=neg ? step.init.arg : step.init;
+      if (!Object.hasOwn(literal,'value') || typeof literal.value!=='bigint') reject();
+      const signed=neg ? -literal.value : literal.value;
+      if (signed<INT_MIN || signed>INT_MAX) reject();
+      return BigInt.asUintN(64,signed);
+    });
+    const updates=preludes.slice(next_slot).map(({kind,slot,value})=>{
+      const op=value?.op==='^^' ? 'x'
+        : extract===2 && value?.op==='wrapping_add' ? 'a'
+        : extract===2 && value?.op==='wrapping_sub' ? 's' : null;
+      if (kind!=='set' || !op || value.type!=='int' ||
+          value.left.kind!=='local' || value.left.slot!==slot ||
+          value.right.kind!=='local' || value.right.slot===slot) reject();
+      return {op,dst:slot,src:value.right.slot};
+    });
+    if (extract===2) {
+      // Only initialized, private scalar lexical slots enter this region.
+      // Signed XOR commutes with projection to 64 bits. No checked arithmetic
+      // may be reinterpreted as modular arithmetic here.
+      const slots=initial.map((value,id)=>({
+        name:'v'+id,id,type:'mod64',ownership:'owned',mutable:preludes[id].mutable,value
+      }));
+      const steps=updates.map(({op,dst,src})=>({op,dst:'v'+dst,src:'v'+src}));
+      return {...lowerOwnedRegion(slots,steps),resultSlot:ast.slot};
+    }
+    const rows=updates.map(({dst,src})=>'x'+dst+src+'\n');
+    return {rir:'RIR1\n'+rows.join(''),initial,resultSlot:ast.slot};
+  }
   let uses_shift=false;
   const emit=node=>{
     if(node.kind==='inline_task')
@@ -375,6 +570,8 @@ export function transpile_to_worker(source) {
     if(node.op==='neg')return `checked(-(${emit(node.arg)}))`;
     const op=node.op;
     const left=emit(node.left),right=emit(node.right);
+    if(op==='wrapping_add'||op==='wrapping_sub')
+      return 'BigInt.asIntN(64, ('+left+') '+(op==='wrapping_add'?'+':'-')+' ('+right+'))';
     if(op==='<<<'||op==='>>>'||op==='ashr'){
       uses_shift=true;
       const static_count=Object.hasOwn(node.right,'value')?node.right.value:
@@ -416,7 +613,7 @@ export function transpile_to_worker(source) {
 // a single actor with one signed-i64 state field, additive ActorMail<int>
 // receive, println, and main spawning exactly one actor. No JS source eval,
 // arbitrary guest expressions, or implicit widening of the language grammar.
-function transpile_actor_tokens(tokens) {
+function transpile_actor_tokens(tokens, linear = false, limit) {
   let i=0;
   const peek=()=>tokens[i];
   const expect=token=>{
@@ -508,7 +705,8 @@ function transpile_actor_tokens(tokens) {
       'export async function create_tenant({tenant,generation}={}){',
     " if(typeof tenant!==\"string\"||tenant.length===0||tenant.length>128||tenant.trim()!==tenant)throw new Error(\"E_TENANT_ID\");if(!Number.isSafeInteger(generation)||generation<1||generation>2147483647)throw new Error(\"E_TENANT_GENERATION\");",
       ' let initialized=false;',
-      ' let state='+initial+';',
+      ...frameGuard(actor,limit),
+      linear ? memorySlot(initial,true) : ' let state='+initial+';',
       ' return {',
       '  async on_message(){',
       "   if(initialized)throw new Error('E_MAIN_ALREADY_CALLED');",
@@ -522,7 +720,8 @@ function transpile_actor_tokens(tokens) {
       "    throw new Error('E_ROUTE_WIRE');",
       '   const raw=new DataView(buffer).getUint8(0);',
       "   if(raw!==0&&raw!==1)throw new Error('E_ROUTE_WIRE');",
-      '   state=raw===1;',
+      ...(limit === undefined ? [] : ['   chargeFrame();']),
+      linear ? '   slot.value=raw===1; const state=slot.value;' : '   state=raw===1;',
       "   return {value:'delivered',stdout:String(state)+'\\n',actors:1};",
       '  }',
       ' };',
@@ -584,7 +783,8 @@ function transpile_actor_tokens(tokens) {
     " if(typeof tenant!==\"string\"||tenant.length===0||tenant.length>128||tenant.trim()!==tenant)throw new Error(\"E_TENANT_ID\");if(!Number.isSafeInteger(generation)||generation<1||generation>2147483647)throw new Error(\"E_TENANT_GENERATION\");",
     ' let initialized=false;',
     ' let terminated=false;',
-    ' let total='+initial+'n;',
+    ...frameGuard(actor,limit),
+    linear ? memorySlot(initial+'n') : ' let total='+initial+'n;',
     ' return {',
     '  async on_message(){',
     "   if(initialized)throw new Error('E_MAIN_ALREADY_CALLED');",
@@ -598,9 +798,11 @@ function transpile_actor_tokens(tokens) {
     "   if(wire_type!=='i64'||!(buffer instanceof ArrayBuffer)||buffer.byteLength!==8)",
     "    throw new Error('E_ROUTE_WIRE');",
     '   try {',
+    ...(limit === undefined ? [] : ['    chargeFrame();']),
+    ...(linear ? ['    const total=slot.value;'] : []),
     bounded ? '    const command=new DataView(buffer).getBigInt64(0,true); const next=command===1n?0n:command===0n&&total<100n?total+1n:total;' : '    const next=checked(total+new DataView(buffer).getBigInt64(0,true));',
-    '    total=next;',
-    "    return {value:'delivered',stdout:String(total)+'\\n',actors:1};",
+    linear ? '    slot.value=next;' : '    total=next;',
+    "    return {value:'delivered',stdout:String("+ (linear ? 'slot.value' : 'total') +")+'\\n',actors:1};",
     '   } catch(error) {',
     "    if(error?.message==='E_GUEST_PANIC_1') {",
     '     terminated=true;',
@@ -694,3 +896,117 @@ export function compile_durable_counter_actor_v1(source) {
 
 // Schema-only AOT checkpoint emitter; not ordinary worker admission.
 export {compile_durable_scalar_codec_v1} from './durable-scalar-codec-v1.mjs';
+
+/** Closed local enum inbox profile: one nullary and one i64 variant.
+ * No network identity, arbitrary ADTs, guest send, or supervisor authority. */
+function transpile_nominal_enum_actor_tokens(tokens) {
+  let i=0;
+  const fail=(code='E_ENUM_ACTOR_PROFILE')=>{throw new TranspileError(code);};
+  const expect=t=>{if(tokens[i++]!==t)fail();};
+  const id=()=>{
+    const n=tokens[i++];
+    if(!/^[A-Za-z_][A-Za-z_0-9]{0,63}$/.test(n??'') ||
+       DURABLE_COUNTER_RESERVED_NAMES.has(n) ||
+       ['enum','receives','sends','never','on','bool','string','ActorMail','ActorRef','Option','Result','Symbol','Any','main','stdio','String','Object','Error','Future','Task','Channel','Array'].includes(n))fail();
+    return n;
+  };
+  const integer=()=>{
+    const neg=tokens[i]==='-';if(neg)i++;
+    const t=tokens[i++];if(!/^\d+$/.test(t??''))fail();
+    const value=checked_decimal(t,neg?INT_MAX+1n:INT_MAX);
+    return neg?-value:value;
+  };
+  const tag=()=>{const t=integer();if(t<0n||t>255n)fail();return Number(t);};
+  expect('define');expect('enum');const family=id();expect('as');
+  const empty=id();expect('=');const emptyTag=tag();
+  const payload=id();expect(':');expect('int');expect('=');const payloadTag=tag();
+  if(empty===payload||emptyTag===payloadTag)fail('E_ENUM_ACTOR_DUPLICATE');
+  expect('end');expect('define');expect('actor');const actor=id();
+  if(actor===family)fail();
+  expect('receives');if(tokens[i++]!==family)fail('E_ACTOR_RECEIVES');
+  expect('sends');expect('never');expect('as');
+  expect('receive');expect('(');expect('ActorMail');expect('<');
+  if(tokens[i++]!==family)fail('E_ACTOR_RECEIVES');
+  expect('>');const mail=id();expect(')');expect(':');expect('void');expect('{');
+  expect('match');expect(mail);expect('.');expect('value');expect('over');
+  let emptyOut=null, payloadSeen=false;
+  for(let arm=0;arm<2;arm++){
+    expect('on');if(tokens[i++]!==family)fail('E_ACTOR_RECEIVES');expect('.');
+    const variant=id();let binding=null;
+    if(variant===payload){if(payloadSeen)fail('E_ENUM_ACTOR_DUPLICATE');expect('(');binding=id();if(binding===mail)fail();expect(')');}
+    else if(variant===empty){if(emptyOut!==null)fail('E_ENUM_ACTOR_DUPLICATE');}
+    else fail('E_ENUM_ACTOR_VARIANT');
+    expect('->');expect('{');expect('stdio');expect('.');expect('println');expect('(');
+    if(binding!==null){expect(binding);payloadSeen=true;}else{emptyOut=integer();}
+    expect(')');expect(';');expect('}');
+  }
+  if(emptyOut===null||!payloadSeen)fail('E_ENUM_ACTOR_EXHAUSTIVE');
+  expect('end');expect('return');expect(';');expect('}');expect('end');
+  expect('pub');expect('fnc');expect('main');expect('(');expect(')');expect(':');expect('int');expect('{');
+  expect('val');id();expect('=');expect('spawn');expect(actor);expect('(');expect(')');expect(';');
+  expect('return');const main=integer();expect(';');expect('}');
+  if(i!==tokens.length)fail('E_TRAILING_SOURCE');
+  // Exact local declaration descriptor, not a globally authenticated schema.
+  // Source strings enter emitted code only via JSON literal encoding.
+  const wireType='atto.enum.local.v1:'+family+':'+empty+'='+emptyTag+':'+payload+':int='+payloadTag;
+  const code=[
+    '// Generated bounded source-local nominal enum receiver.',
+    'export async function create_tenant({tenant,generation}={}){',
+    " if(typeof tenant!=='string'||!tenant.length||tenant.length>128||tenant.trim()!==tenant)throw new Error('E_TENANT_ID');",
+    " if(!Number.isSafeInteger(generation)||generation<1||generation>2147483647)throw new Error('E_TENANT_GENERATION');",
+    ' let initialized=false;',
+    ' return {async on_message(){',
+    " if(initialized)throw new Error('E_MAIN_ALREADY_CALLED'); initialized=true;",
+    ' return {value:'+JSON.stringify(String(main))+',stdout:"",actors:1};',
+    ' }, async on_route({actor_id,wire_type,buffer}){',
+    " if(!initialized)throw new Error('E_GUEST_NOT_READY');",
+    " if(actor_id!==1)throw new Error('E_ACTOR_REF');",
+    ' if(wire_type!=='+JSON.stringify(wireType)+"||!(buffer instanceof ArrayBuffer))throw new Error('E_ROUTE_WIRE');",
+    " const view=new DataView(buffer); if(view.byteLength!==1&&view.byteLength!==9)throw new Error('E_ROUTE_WIRE');",
+    ' const tag=view.getUint8(0); let output;',
+    ' if(tag==='+emptyTag+'&&view.byteLength===1) output='+JSON.stringify(String(emptyOut))+';',
+    ' else if(tag==='+payloadTag+'&&view.byteLength===9)output=String(view.getBigInt64(1,true));',
+    " else throw new Error('E_ROUTE_WIRE');",
+    " return {value:'delivered',stdout:output+'\\n',actors:1};",
+    ' }};',
+    '}',
+    ''
+  ].join('\n');
+  return {backend:'js',trusted:true,guest_abi:'atto.js.browser.nominal-enum-local.v1',module_source:code,wire_type:wireType};
+}
+
+// Opt-in build-time actor profile. This never widens ordinary worker admission.
+// Bind the actor envelope and all borrows before generating either direction.
+export function compile_reversible_counter(source) {
+  const tokens=checked_tokens(source);
+  let cursor=0;
+  function take(pattern) {
+    const words=pattern.split(' ');
+    if (!words.every((word,i)=>tokens[cursor+i]===word)) return false;
+    cursor+=words.length;
+    return true;
+  }
+  function requirePattern(pattern) {
+    if (!take(pattern)) throw new TranspileError('E_REV_COUNTER_SYNTAX');
+  }
+  requirePattern('define serial actor Counter receives int as state { let int value = 1 ; }');
+  requirePattern('receive ( ActorMail < int > mail ) : void using state . read , state . write {');
+  requirePattern('self . handle_state ( critical - write | s | -> {');
+  const steps=[];
+  while(tokens[cursor]!=='}') {
+    if(steps.length===64) throw new TranspileError('E_REV_COUNTER_LIMIT');
+    const op=take('s . value = s . value . wrapping_add ( mail . value ) ;') ? 'a'
+      :take('s . value = s . value . wrapping_sub ( mail . value ) ;') ? 's'
+      :take('s . value ^^= mail . value ;') ? 'x' : null;
+    if(!op) throw new TranspileError('E_REV_COUNTER_EFFECT');
+    steps.push({op,dst:'value',src:'amount'});
+  }
+  if(!steps.length) throw new TranspileError('E_REV_COUNTER_EMPTY');
+  requirePattern('} ) ; } end');
+  if(cursor!==tokens.length) throw new TranspileError('E_TRAILING_SOURCE');
+  const slots=['value','amount'].map((name,id)=>({
+    name,id,type:'mod64',ownership:'owned',mutable:id===0,value:id===0?1n:0n
+  }));
+  const {rir,certificate,module}=lowerOwnedRegion(slots,steps);
+  return {rir,certificate,module};
+}

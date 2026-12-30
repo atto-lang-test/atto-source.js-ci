@@ -10,8 +10,10 @@ export class FreestandingCoreError extends Error {
   }
 }
 
-export function compileFreestandingCore(source) {
-  const ir=compileToProgramIRV2(source);
+export function compileFreestandingCore(source, moduleName = 'core') {
+  if (moduleName !== 'core' && moduleName !== 'cmp')
+    throw new FreestandingCoreError('unsupported freestanding core unit');
+  const ir=compileToProgramIRV2(source,{freestandingCore:true});
   // Guard the same compiler-owned ADT/collection names as Java and Rust.
   // This does not grant any new allocation, borrowing or generic lowering.
   if (ir.functions.some(f => isProtectedPreludeIdentity(f.name))) {
@@ -21,14 +23,15 @@ export function compileFreestandingCore(source) {
   // may therefore export functions directly from `namespace core;` without
   // manufacturing a `core` object. Keep legacy `define module core` working.
   const moduleCore = ir.sourceNamespace === null &&
-    ir.modules.length === 1 && ir.modules[0] === 'core';
-  const namespaceCore = ir.sourceNamespace === 'core' && ir.modules.length === 0;
+    ir.modules.length === 1 && ir.modules[0] === moduleName;
+  const namespaceCore = moduleName === 'core' && ir.sourceNamespace === 'core' && ir.modules.length === 0;
   if ((!moduleCore && !namespaceCore) || !ir.functions.length ||
       ir.functions.some(f => f.kind !== 'fnc' ||
-        f.module !== (moduleCore ? 'core' : null)) ||
+        f.module !== (moduleCore ? moduleName : null)) ||
       (ir.classes?.length ?? 0) !== 0 || (ir.generators?.length ?? 0) !== 0)
     throw new FreestandingCoreError(
-      'requires one core module or namespace core with source-only functions');
+      moduleName === 'core' ? 'requires one core module or namespace core with source-only functions'
+        : 'requires one ' + moduleName + ' module with source-only functions');
   // The validated program-v2 dialect has no imports, host access, FFI,
   // allocations, clocks, networking, OS handles, dynamic loaders or reflection.
   // This is a deliberately narrow *source-effect* admission proof, not a
@@ -40,7 +43,7 @@ export function compileFreestandingCore(source) {
 // Callers provide explicitly trusted source bytes. 'use namespace' is NOT a
 // package import grant, a filesystem path, or a dynamic JS runtime global.
 export function compileOwnedCoreMath(source) {
-  const ir=compileToProgramIRV2(source);
+  const ir=compileToProgramIRV2(source,{freestandingCore:true});
   if(ir.sourceNamespace!=='atto.core.math' || ir.modules.length!==0 ||
      !ir.functions.length || !ir.functions.some(f=>f.pub) ||
      ir.functions.some(f=>f.module!==null||f.kind!=='fnc') ||
@@ -62,7 +65,7 @@ export function compileOwnedCoreMath(source) {
 // Require the complete reviewed interface: a spoofed or partially linked
 // module must not acquire a trusted-looking "cell" export.
 export function compileOwnedCoreCellPolicy(source) {
-  const ir=compileToProgramIRV2(source);
+  const ir=compileToProgramIRV2(source,{freestandingCore:true});
   const signatures=new Map([
     ['can_borrow_read','bool'],['can_borrow_write','bool'],
     ['readers_after_acquire','int'],['readers_after_release','int'],
@@ -91,8 +94,8 @@ export function compileOwnedCoreCellPolicy(source) {
 }
 
 
-export function checkFreestandingCore(source) {
-  compileFreestandingCore(source);
+export function checkFreestandingCore(source, moduleName) {
+  compileFreestandingCore(source, moduleName);
   return true;
 }
 

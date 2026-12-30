@@ -123,6 +123,7 @@ function parseSource(src) {
       return { type: 'char', pred: (x) => x === lit };
     }
     if (c === 41 || c === 124 || c === undefined) fail('E_PATTERN_SYNTAX', 'expected an expression');
+    if (c === 125) fail('E_PATTERN_SYNTAX', 'unmatched closing brace');
     if (c === 42 || c === 43 || c === 63 || c === 123) fail('E_PATTERN_SYNTAX', 'quantifier without a target');
     i++;
     return { type: 'char', pred: (x) => x === c };
@@ -136,8 +137,8 @@ function parseSource(src) {
     return n;
   }
   function parseRepeat() {
-    let atom = parseAtom();
-    for (;;) {
+    const atom = parseAtom();
+    {
       const c = peek();
       let min, max;
       if (c === 42) { min = 0; max = Infinity; i++; }
@@ -158,7 +159,8 @@ function parseSource(src) {
       if (atom.type === 'bol' || atom.type === 'eol') fail('E_PATTERN_SYNTAX', 'cannot repeat an anchor');
       let lazy = false;
       if (peek() === 63) { lazy = true; i++; }
-      atom = { type: 'repeat', body: atom, min, max, lazy };
+      // A second quantifier is a syntax error. A grouped repeat remains valid.
+      return { type: 'repeat', body: atom, min, max, lazy };
     }
   }
   function parseConcat() {
@@ -177,7 +179,7 @@ function parseSource(src) {
 }
 
 // ---------- compiler: AST -> Pike VM program ----------
-function compile(ast, maxProgram) {
+function compile(ast, maxProgram, workLimit = Infinity) {
   const prog = [];
   const emit = (ins) => {
     if (prog.length >= maxProgram) throw new PatternError('E_PATTERN_BUDGET', `compiled program exceeds ${maxProgram} instructions`);
@@ -185,6 +187,8 @@ function compile(ast, maxProgram) {
     return prog.length - 1;
   };
   function gen(n) {
+    // Count empty repeated bodies even when no instruction is emitted.
+    if (--workLimit < 0) throw new PatternError('E_PATTERN_BUDGET', 'expansion limit');
     switch (n.type) {
       case 'char': emit({ op: 'char', pred: n.pred }); return;
       case 'bol': emit({ op: 'bol' }); return;
@@ -241,30 +245,47 @@ function compile(ast, maxProgram) {
   return prog;
 }
 
+// Predicates stay in the compiler. The guest receives only numeric tables.
+export function booleanInstructions(source) {
+  const program = compile(parseSource(source).ast, 512, 4096);
+  if (program.some(op => op.op === 'bol' || op.op === 'eol'))
+    throw new PatternError('E_PATTERN_UNSUPPORTED', 'anchors unavailable in full-string DFA profile');
+  return program;
+}
+
 // ---------- Pike VM ----------
-function run(prog, slotCount, input, startPos, anchored) {
+function run(prog, slotCount, input, startPos, anchored, requireEnd = false) {
   const len = input.length;
   let clist = [];
   let matched = null;
   let gen = 0;
   const mark = new Int32Array(prog.length).fill(-1);
   function add(list, pc, caps, pos) {
-    // Iterative-safe recursion depth is bounded by program size.
-    if (mark[pc] === gen) return;
-    mark[pc] = gen;
-    const ins = prog[pc];
-    switch (ins.op) {
-      case 'jmp': add(list, ins.to, caps, pos); return;
-      case 'split': add(list, ins.x, caps, pos); add(list, ins.y, caps, pos); return;
-      case 'save': {
-        const next = caps.slice();
-        next[ins.slot] = pos;
-        add(list, pc + 1, next, pos);
-        return;
+    // Explicit DFS avoids host recursion while preserving x-before-y priority.
+    const pending = [{ pc, caps }];
+    while (pending.length) {
+      const t = pending.pop();
+      if (mark[t.pc] === gen) continue;
+      mark[t.pc] = gen;
+      const ins = prog[t.pc];
+      switch (ins.op) {
+        case 'jmp': pending.push({ pc: ins.to, caps: t.caps }); break;
+        case 'split':
+          pending.push({ pc: ins.y, caps: t.caps }, { pc: ins.x, caps: t.caps }); break;
+        case 'save': {
+          const next = t.caps.slice();
+          next[ins.slot] = pos;
+          pending.push({ pc: t.pc + 1, caps: next });
+          break;
+        }
+        case 'bol':
+          if (pos === 0) pending.push({ pc: t.pc + 1, caps: t.caps });
+          break;
+        case 'eol':
+          if (pos === len) pending.push({ pc: t.pc + 1, caps: t.caps });
+          break;
+        default: list.push(t);
       }
-      case 'bol': if (pos === 0) add(list, pc + 1, caps, pos); return;
-      case 'eol': if (pos === len) add(list, pc + 1, caps, pos); return;
-      default: list.push({ pc, caps });
     }
   }
   let pos = startPos;
@@ -277,7 +298,11 @@ function run(prog, slotCount, input, startPos, anchored) {
     gen++;
     for (const t of clist) {
       const ins = prog[t.pc];
-      if (ins.op === 'match') { matched = t.caps; break; } // cut lower-priority threads
+      if (ins.op === 'match') {
+        // Full acceptance must keep lower-priority paths alive until the end.
+        if (requireEnd && pos !== len) continue;
+        matched = t.caps; break; // cut lower-priority threads only on admissible success
+      }
       if (ins.op === 'char' && cp >= 0 && ins.pred(cp)) add(nlist, t.pc + 1, t.caps, pos + width);
     }
     if (pos >= len) break;
@@ -289,7 +314,7 @@ function run(prog, slotCount, input, startPos, anchored) {
     if (nlist.length === 0) break;
     clist = nlist;
   }
-  if (matched === null) {
+  if (!requireEnd && matched === null) {
     // A trailing match thread may remain in the final list.
     for (const t of clist) if (prog[t.pc].op === 'match') { matched = t.caps; break; }
   }
@@ -305,6 +330,16 @@ function toResult(input, caps) {
   return { start: caps[0], end: caps[1], text: input.slice(caps[0], caps[1]), groups };
 }
 
+// Public offsets are UTF-16 code-unit indices at scalar boundaries.
+function checkPosition(input, pos) {
+  if (typeof input !== 'string') throw new TypeError('input must be a string');
+  if (!Number.isSafeInteger(pos) || pos < 0 || pos > input.length ||
+      (pos > 0 && pos < input.length &&
+       input.charCodeAt(pos - 1) >= 0xd800 && input.charCodeAt(pos - 1) <= 0xdbff &&
+       input.charCodeAt(pos) >= 0xdc00 && input.charCodeAt(pos) <= 0xdfff))
+    throw new RangeError('invalid text pattern offset');
+}
+
 export function compilePattern(source, { maxProgram = DEFAULT_MAX_PROGRAM } = {}) {
   const { ast, groups } = parseSource(source);
   const prog = compile(ast, maxProgram);
@@ -315,25 +350,29 @@ export function compilePattern(source, { maxProgram = DEFAULT_MAX_PROGRAM } = {}
     programSize: prog.length,
     /** Leftmost match (leftmost-first priority among alternatives). */
     match(input, from = 0) {
-      if (typeof input !== 'string') throw new TypeError('input must be a string');
+      checkPosition(input, from);
       return toResult(input, run(prog, slots, input, from, false));
     },
     /** Match that must start exactly at `pos` (used by combinators). */
     matchAt(input, pos) {
+      checkPosition(input, pos);
       return toResult(input, run(prog, slots, input, pos, true));
     },
     test(input) { return this.match(input) !== null; },
     fullMatch(input) {
-      const m = this.matchAt(input, 0);
-      return m && m.end === input.length ? m : null;
+      if (typeof input !== 'string') throw new TypeError('input must be a string');
+      return toResult(input, run(prog, slots, input, 0, true, true));
     },
     *matchAll(input) {
+      checkPosition(input, 0);
       let from = 0;
       while (from <= input.length) {
         const m = this.match(input, from);
         if (!m) return;
         yield m;
-        from = m.end > m.start ? m.end : m.end + 1;
+        if (m.end > m.start) from = m.end;
+        else if (m.end === input.length) return;
+        else from = m.end + (input.codePointAt(m.end) > 0xffff ? 2 : 1);
       }
     },
   });
