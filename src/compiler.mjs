@@ -2034,7 +2034,10 @@ export function lowerNativeMain(source, policy) {
     parameter = name();
     if (parameter === alias) reject();
   }
-  for (const token of [')',':','int','{','return',alias,'.']) take(token);
+  for (const token of [')',':','int','{']) take(token);
+  if (tokens[index].value === 'const')
+    return lowerArchiveScope({tokens,position:()=>index,take,name,alias,parameter,pkg,policy});
+  for (const token of ['return',alias,'.']) take(token);
   const symbol = name();
   take('(');
   let plan;
@@ -2052,6 +2055,86 @@ export function lowerNativeMain(source, policy) {
   return plan;
 }
 
+// Straight-line ownership profile. Only the compiler can create or refer
+// to the owner slot. Instructions carry scalar indices, never a handle.
+function lowerArchiveScope({tokens, position, take, name, alias, parameter, pkg, policy}) {
+  const peek = () => tokens[position()];
+  function fail(code) { throw new CompileError(code, peek(), code); }
+  const plan = {package:pkg, symbol:'session_blocking', signature:'archive-session-v1'};
+  authorizeNativeMain(policy, plan);
+  if (pkg !== 'archive_store' || !parameter) fail('E_NATIVE_HANDLE_TYPE');
+  const reserved = new Set(['defer','await','spawn','take','borrow','share','close']);
+  if (reserved.has(alias) || reserved.has(parameter)) fail('E_NATIVE_HANDLE_NAME');
+  const used = new Set([alias,parameter]);
+  function binding() {
+    const id = name();
+    if (used.has(id) || reserved.has(id)) fail('E_NATIVE_HANDLE_NAME');
+    used.add(id);
+    return id;
+  }
+  function sequence(...values) { for (const value of values) take(value); }
+  take('const');
+  if (peek().value === 'NativeHandle') {
+    sequence('NativeHandle','<');
+    if (peek().value !== alias) fail('E_NATIVE_HANDLE_TYPE');
+    sequence(alias,'.','Archive','>');
+  }
+  const owner = binding();
+  sequence('=',alias,'.','open_blocking','(',')',';');
+  const steps = [];
+  const locals = new Map();
+  let closed = false, deferred = false;
+  function close(defer) {
+    if (closed || deferred) fail('E_NATIVE_DOUBLE_CLOSE');
+    sequence(owner,'.','close','(',')',';');
+    if (defer) deferred = true;
+    else closed = true;
+  }
+  function result() {
+    if (peek().value === owner && tokens[position()+1]?.value !== '.')
+      fail('E_NATIVE_HANDLE_ESCAPE');
+    if (peek().value !== owner) {
+      const slot = locals.get(peek().value);
+      if (slot === undefined) fail('E_NATIVE_HANDLE_OPERAND');
+      name();
+      return slot;
+    }
+    if (closed) fail('E_NATIVE_USE_AFTER_CLOSE');
+    if (steps.length >= 64) fail('E_NATIVE_HANDLE_LIMIT');
+    sequence(owner,'.');
+    const op = name();
+    take('(');
+    let row;
+    if (op === 'verify_blocking') {
+      row = locals.get(peek().value);
+      if (row === undefined) fail('E_NATIVE_HANDLE_OPERAND');
+      name();
+      take(',');
+    } else if (op !== 'append_blocking') fail('E_NATIVE_HANDLE_METHOD');
+    if (peek().value !== parameter) fail('E_NATIVE_HANDLE_OPERAND');
+    sequence(parameter,')');
+    return steps.push(Object.freeze({op,row})) - 1;
+  }
+  while (peek().value !== 'return') {
+    if (peek().value === 'defer') {
+      take('defer');
+      close(true);
+    } else if (peek().value === owner) {
+      close(false);
+    } else if (peek().value === 'const') {
+      sequence('const','int');
+      const local = binding();
+      take('=');
+      locals.set(local,result());
+      take(';');
+    } else fail('E_NATIVE_HANDLE_ESCAPE');
+  }
+  take('return');
+  const output = result();
+  sequence(';','}','<eof>');
+  return Object.freeze({...plan, steps:Object.freeze(steps), output});
+}
+
 function authorizeNativeMain(policy, plan) {
   if (policy?.profile !== 'regular' || policy.package !== plan.package ||
       policy.symbol !== plan.symbol || policy.signature !== plan.signature)
@@ -2060,11 +2143,11 @@ function authorizeNativeMain(policy, plan) {
 
 // Read intrinsic typed array metadata rather than trusting shadowable
 // byteLength, buffer or iterator properties on caller-owned views.
-function snapshotNativeBytes(input) {
+function snapshotNativeBytes(input, limit = 16777216) {
   try {
     const proto = Object.getPrototypeOf(Uint8Array.prototype);
     const get = key => Object.getOwnPropertyDescriptor(proto,key).get.call(input);
-    if (get(Symbol.toStringTag) !== 'Uint8Array' || get('byteLength') > 16777216)
+    if (get(Symbol.toStringTag) !== 'Uint8Array' || get('byteLength') > limit)
       throw new Error();
     // Reject shared backing even in other realms. A simultaneous writer
     // could otherwise change the payload while the copy is being made.
@@ -2079,6 +2162,36 @@ export function compileNativeMain(source, policy) {
   const plan = lowerNativeMain(source, policy);
   return Object.freeze({async main(...args) {
     authorizeNativeMain(policy, plan);
+    if (plan.signature === 'archive-session-v1') {
+      if (typeof policy.openSession !== 'function') throw new Error('E_NATIVE_DENIED');
+      if (args.length !== 1) throw new TypeError('E_NATIVE_BYTES');
+      const input = snapshotNativeBytes(args[0],1048576);
+      const session = await policy.openSession();
+      let primary, failed = false;
+      try {
+        const values = [];
+        for (const {op,row} of plan.steps) {
+          authorizeNativeMain(policy,plan);
+          const value = op === 'append_blocking'
+            ? await session.append(input) : await session.verify(values[row],input);
+          if (typeof value !== 'bigint' || BigInt.asIntN(64,value) !== value ||
+              (op === 'append_blocking' ? value <= 0n : value !== BigInt(input.length)))
+            throw new RangeError('E_NATIVE_RESULT');
+          values.push(value);
+        }
+        return values[plan.output];
+      } catch (error) {
+        failed = true;
+        primary = error;
+        throw error;
+      } finally {
+        try { await session.close(); }
+        catch (cleanup) {
+          if (failed) throw new AggregateError([primary,cleanup],'E_NATIVE_CLEANUP');
+          throw cleanup;
+        }
+      }
+    }
     const bytes = plan.signature === 'bytes->i64';
     if (bytes && args.length !== 1) throw new TypeError('E_NATIVE_BYTES');
     const result = bytes

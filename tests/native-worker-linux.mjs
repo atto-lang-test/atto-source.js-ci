@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {spawnNodeActor} from '../src/actor-host.node.mjs';
-import {openSupervisedNativeWorker,createNativeBudget} from '../src/native-host.node.mjs';
+import {compileNativeNodeMain,openSupervisedNativeWorker,createNativeBudget} from '../src/native-host.node.mjs';
 
 const [root,manager] = process.argv.slice(2);
 const dir = mkdtempSync(join(tmpdir(),'atto-worker-'));
@@ -72,6 +72,45 @@ try {
   await next.worker.close();
   assert.equal(await next.decision,'stop');
   assert.equal(await supervisor.request('count'),2);
+  const source = `import store from "native:archive_store";
+pub fnc main(Bytes payload): int {
+  const NativeHandle<store.Archive> db = store.open_blocking();
+  defer db.close();
+  const int row = db.append_blocking(payload);
+  return db.verify_blocking(row, payload);
+}`;
+  const policy = {...cfg,signature:'archive-session-v1',supervisor};
+  const program = compileNativeNodeMain(source,policy);
+  assert.throws(()=>compileNativeNodeMain(source,{...policy,budget:undefined}),/DENIED/);
+  assert.throws(()=>compileNativeNodeMain(source,cfg),/DENIED/);
+  policy.profile='tenant';
+  await assert.rejects(program.main(op(1)),/DENIED/);
+  policy.profile='regular';
+  const old = pid();
+  await assert.rejects(program.main(new Uint8Array(1048577)),/E_NATIVE_BYTES/);
+  assert.equal(pid(),old);
+  const input = op(0,255,128,0);
+  const pending = program.main(input);
+  input.fill(42);
+  await assert.rejects(program.main(input),/E_NATIVE_BUSY/);
+  assert.equal(await pending,4n);
+  // Fresh worker verifies the original snapshot, after scoped cleanup.
+  const reader = await open();
+  await reader.worker.call(op(1));
+  assert.equal(await reader.worker.call(op(3,3,0,0,0,0,0,0,0,0,255,128,0)),4n);
+  await reader.worker.call(op(4));
+  await reader.worker.close();
+  await reader.decision;
+  const declared = readFileSync(manifest);
+  writeFileSync(manifest,base);
+  await assert.rejects(program.main(input),/E_NATIVE_(EXIT|IO|CLOSED)/);
+  writeFileSync(manifest,declared);
+  assert.equal(await program.main(op()),0n);
+  assert.equal(await program.main(new Uint8Array(1048576)),1048576n);
+  const explicit = compileNativeNodeMain(source.replace('defer db.close();','')
+    .replace('return db.verify_blocking(row, payload);','db.close(); return row;'),policy);
+  assert.equal(await explicit.main(op(99)),6n);
+  console.log('Scoped native source, snapshot, contention, grant failure and reacquisition passed');
   console.log('Worker crash, actor notification, replacement, stale handle and SQLite reopen passed');
 } finally {
   await budget.close();
