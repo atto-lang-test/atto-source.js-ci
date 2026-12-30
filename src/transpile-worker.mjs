@@ -489,7 +489,9 @@ function compile_worker(source, extract, onWarning) {
         if(!explicit && peek()==='=')throw new TranspileError('E_EXPLICIT_SET_REQUIRED');
         const compound=peek()==='^^=';
         if(compound&&slot.type!=='int')fail_type();
-        expect(compound?'^^=':'<-');
+        const transfer=peek()==='<-';
+        if(transfer && slot.type!=='int')fail_type();
+        expect(compound?'^^=':transfer?'<-':'=');
         const rhs=typed(parse_expression(0,depth+1),slot.type);expect(';');
         const value=compound?{op:'^^',left:{kind:'local',slot:slot.id,type:'int'},right:rhs,type:'int'}:rhs;
         out.push({kind:'set',slot:slot.id,value});

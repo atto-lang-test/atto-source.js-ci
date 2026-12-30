@@ -31,3 +31,11 @@ test('val, const mut and aliases have fixed scalar roots',async()=>{
   transpile_to_worker(main('/* val mut */\nval mut int x = 42;'),{onWarning:w=>warnings.push(w)});
   assert.deepEqual(warnings.map(w=>[w.code,w.line,w.column]),[['redundant_mut',2,5]]);
 });
+
+test('ordinary assignment and scalar transfer preserve the copy source',async()=>{
+  for(const op of ['=','<-']){
+    assert.equal(await execute(main('let x = 43; val y = 1; set x '+op+' x ^^ y;')),'42');
+    assert.equal(await execute(main('let x = 0; let y = 21; set x '+op+' y; set x = x + y;')),'42');
+    assert.throws(()=>transpile_to_worker(main('val x = 1; set x '+op+' 2;')),{code:'E_IMMUTABLE_ASSIGNMENT'});
+  }
+});
