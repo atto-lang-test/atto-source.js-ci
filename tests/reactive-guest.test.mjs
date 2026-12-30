@@ -169,3 +169,24 @@ test('chained computeds publish to both sinks and preserve equal-value overrides
   assert.deepEqual(await run(cutoff), [11n,11n]);
   assert.deepEqual(await run(cutoff.replace('return second.get();', 'return first.get();')), [14n,14n]);
 });
+
+test('nested batches settle a diamond once and disposal removes pending work', async () => {
+  const guest = await readFile(new URL('fixtures/reactive-diamond.atto', import.meta.url), 'utf8');
+  for (const [from, to, expected] of [
+    ['sync.dispose();', 'sync.dispose();', 42n],
+    ['sync.dispose();', '', 56n],
+    ['sync.dispose();', 'sync.dispose(); sync.dispose();', 42n],
+    ['result.set(9);', 'result.set(9); sync.dispose();', 9n],
+    ['count.update(|n| -> n + 3);', 'count.set(1);', 9n],
+    ['count.set(3);', 'count.set(9223372036854775807); count.set(3);', 42n],
+    ['count.set(8);', 'count.set(9223372036854775807);', 42n],
+    ['return result.get();', 'return total.get();', 56n],
+  ]) {
+    assert.ok(guest.includes(from));
+    assert.deepEqual(await run(guest.replace(from, to)), [expected, expected]);
+  }
+  for (const [from, to] of [
+    ['sync.dispose();', 'count.dispose();'], ['batch(||', 'batch(()'],
+    ['five.get()', 'sync.get()'], ['sync.dispose();', 'sync.dispose(1);'],
+  ]) assert.throws(() => compile(guest.replace(from, to)), CompileError);
+});

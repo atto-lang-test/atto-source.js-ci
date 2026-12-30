@@ -10,7 +10,7 @@ export function emitReactiveInt(tokens, CompileError) {
     '  return x;',
     '}',
     'export function main() {',
-    '  const { signal, computed, reactive_scope } = create_reactive_runtime();',
+    '  const { signal, computed, reactive_scope, batch } = create_reactive_runtime();',
     '  const scope = reactive_scope();',
     '  try {',
   ];
@@ -103,11 +103,29 @@ export function emitReactiveInt(tokens, CompileError) {
     take(')', ';');
     return b.id + '.update(v => ' + arg + ');';
   }
+  function statement(depth = 0) {
+    if (at('batch') && tokens[i + 1]?.value === '(') {
+      if (depth >= 32) fail('batch nesting limit');
+      take('batch','(','|','|','->','{');
+      code.push('    batch(() => {');
+      while (!at('}')) statement(depth + 1);
+      take('}',')',';');
+      code.push('    });');
+      return;
+    }
+    if (tokens[i + 2]?.value === 'dispose') {
+      const handle = lookup(name(), 'effect');
+      take('.', 'dispose', '(', ')', ';');
+      code.push('    ' + handle.id + '();');
+      return;
+    }
+    code.push('    ' + mutation(true));
+  }
   if (tokens.length > 2048) fail('token limit');
   take('pub','fnc','main','(',')',':','int','{');
   while (!at('return')) {
     if (!at('const')) {
-      code.push('    ' + mutation(true));
+      statement();
       continue;
     }
     take('const');
@@ -116,6 +134,7 @@ export function emitReactiveInt(tokens, CompileError) {
     if (bindings.size >= 64) fail('binding limit');
     take('=');
     const id = 'b' + bindings.size;
+    const effect = at('Effect');
     let init, boolean = false, read = false, write = false, cell = false;
     if (at('Signal') || at('Computed')) {
       cell = at('Signal');
@@ -146,7 +165,7 @@ export function emitReactiveInt(tokens, CompileError) {
       take('(');
     }
     take(')', ';');
-    bindings.set(key, {id, read, write, cell, boolean});
+    bindings.set(key, {id, read, write, cell, boolean, effect});
     code.push('    const ' + id + ' = ' + init + ';');
   }
   take('return');
