@@ -475,7 +475,7 @@ function tokenize(source, scheduledFutureFormals=false, metadataProfile=false, a
       for(let n=0;n<marker.length;n++)advance();
     } else if (source.startsWith('^^',pos)) {
       emit('sym','^^',start); advance(); advance();
-    } else if (c==='@' && (metadataProfile===true || localConstSigil===true)) {
+    } else if (c==='@' && (metadataProfile===true || localConstSigil===true || /^@(?:requires|ensures)\b/.test(source.slice(pos,pos+10)))) {
       emit('sym',c,start); advance();
     } else if ('(){}[]:,;+-*/=.<>!¬?^&|$'.includes(c)) {
       emit('sym',c,start); advance();
