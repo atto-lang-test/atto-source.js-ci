@@ -24,7 +24,7 @@ function checked_decimal(token, ceiling=INT_MAX) {
     throw new TranspileError('E_INT_OVERFLOW');
   return BigInt(significant);
 }
-function tokenize(source) {
+function tokenize(source,positions) {
   const tokens = [];
   let i=0;
   while (i < source.length) {
@@ -36,6 +36,7 @@ function tokenize(source) {
       i++;
       continue;
     }
+    if(positions) positions[tokens.length]=i;
     const contextualWord = /^[A-Za-z_][A-Za-z_0-9]*/.exec(tail)?.[0];
     if (contextualWord && missingBangKeywordSeparator(contextualWord, tail.slice(contextualWord.length)))
       throw new TranspileError('E_BANG_KEYWORD_WHITESPACE');
@@ -69,7 +70,7 @@ function tokenize(source) {
       i+=bang[0].length;
       continue;
     }
-    const token = /^(?:"(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|[^"\\\x00-\x1f])*"|->|<<<|>>>|<<|>>|\^\^=|\^\^|&&|\|\||==|!=|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[(){}:;,+*\-.=<>?^&|])/.exec(tail);
+    const token = /^(?:"(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|[^"\\\x00-\x1f])*"|->|<-|@|<<<|>>>|<<|>>|\^\^=|\^\^|&&|\|\||==|!=|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[(){}:;,+*\-.=<>?^&|])/.exec(tail);
     if (!token) throw new TranspileError('E_UNSUPPORTED_TOKEN');
     tokens.push(token[0]);
     if (tokens.length > MAX_TOKENS) throw new TranspileError('E_TOKEN_LIMIT');
@@ -189,7 +190,7 @@ function actorPolicy(tokens) {
   return {tokens:tokens.slice(i), limit:depth === 0 ? 0 : lifetime};
 }
 
-function checked_tokens(source) {
+function checked_tokens(source,positions) {
   if (typeof source !== 'string' || new TextEncoder().encode(source).byteLength > MAX_SOURCE) throw new TranspileError('E_SOURCE_LIMIT');
   // Raw terminal controls and NUL must not be hidden in comments or
   // visually interfere with reviewing source code before compilation.
@@ -212,7 +213,7 @@ function checked_tokens(source) {
   // Trojan Source controls can reorder displayed source invisibly.
   if (/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(source))
     throw new TranspileError('E_BIDI_CONTROL');
-  const rawTokens=tokenize(source);
+  const rawTokens=tokenize(source,positions);
   if(rawTokens.some(t=>['pipe','rpipe','pipe!','rpipe!'].includes(t)))
     throw new TranspileError('E_UNSUPPORTED_CONTINUOUS_PIPE');
   if(rawTokens.includes('stop!'))throw new TranspileError('E_STOP_BACKEND_UNSUPPORTED');
@@ -300,8 +301,8 @@ function lower_impl(tokens) {
   return ['pub','fnc','main','(',')',':','int','{','return',selected.constant??initial,';','}'];
 }
 
-export function transpile_to_worker(source) {
-  return compile_worker(source, false);
+export function transpile_to_worker(source, {onWarning}={}) {
+  return compile_worker(source, false,onWarning);
 }
 
 // Build-time extraction only. The region starts after local initialization
@@ -314,8 +315,9 @@ export function extract_rir2(source) {
   return compile_worker(source, 2);
 }
 
-function compile_worker(source, extract) {
-  let {tokens,limit}=actorPolicy(checked_tokens(source));
+function compile_worker(source, extract, onWarning) {
+  const positions=[];
+  let {tokens,limit}=actorPolicy(checked_tokens(source,positions));
   if (extract && (!['pub','fnc'].includes(tokens[0]) ||
       tokens.some(t=>['impl','Result','match','parse'].includes(t))))
     throw new TranspileError(extract===2 ? 'E_RIR2_UNSUPPORTED' : 'E_RIR1_UNSUPPORTED');
@@ -348,7 +350,7 @@ function compile_worker(source, extract) {
     for(let j=scopes.length-1;j>=0;j--)if(scopes[j].has(name))return scopes[j].get(name);
     throw new TranspileError('E_UNBOUND');
   };
-  const reserved=new Set(['let','val','int','bool','void','true','false','return','sync','task','do','if','then','else','fi','await','defer','new','match','spawn','end','fnc','pub','trap','throw','raise','panic','AND','OR','XOR','eq','!eq']);
+  const reserved=new Set(['let','val','set','mut','const','as','int','bool','void','true','false','return','sync','task','do','if','then','else','fi','await','defer','new','match','spawn','end','fnc','pub','trap','throw','raise','panic','AND','OR','XOR','eq','!eq']);
   const identifier=()=>{
     const n=tokens[i++];
     if(!/^[A-Za-z_][A-Za-z_0-9]*$/.test(n??'')||reserved.has(n))
@@ -451,21 +453,43 @@ function compile_worker(source, extract) {
     if(depth>=MAX_DEPTH)throw new TranspileError('E_NESTING_LIMIT');
     const out=[];
     while(true){
-      if(peek()==='let'||peek()==='val'){
-        const mutable=tokens[i++]==='let';
-        const declared=['int','bool'].includes(peek())?tokens[i++]:null;
+      const scalar=t=>t==='int'||t==='bool';
+      if(['let','val','const','@'].includes(peek()) || scalar(peek())){
+        const kind=tokens[i++];
+        const mutable=kind==='let';
+        let declared=scalar(kind)?kind:null;
+        if(declared && peek()==='@') i++;
+        if(!scalar(kind) && peek()==='mut'){
+          if(kind==='val' && onWarning){
+            const lines=source.slice(0,positions[i]).split(/\r\n|[\r\n\u0085\u2028\u2029]/);
+            onWarning({severity:'warning',code:'redundant_mut',message:"'val' already implies mutable contents",
+              line:lines.length,column:lines.at(-1).length+1});
+          }
+          i++;
+        }
+        if(!declared && scalar(peek())) declared=tokens[i++];
         const name=identifier();
-        if(scopes.at(-1).has(name))throw new TranspileError('E_DUPLICATE_LOCAL');
+        if(!declared && (peek()===':'||peek()==='as')){
+          i++;
+          if(!scalar(peek())) fail_type();
+          declared=tokens[i++];
+        }
+        const previous=scopes.at(-1).get(name);
+        if(previous && !(mutable && previous.mutable))throw new TranspileError('E_DUPLICATE_LOCAL');
+        // Resolve a shadowing initializer before publishing its new physical slot.
         expect('=');const init=parse_expression(0,depth+1);expect(';');
         if(init.type==='void'||(declared!==null&&declared!==init.type))fail_type();
         const slot={id:next_slot++,type:init.type,mutable};
         scopes.at(-1).set(name,slot);out.push({kind:'bind',slot:slot.id,mutable,init});
-      }else if(tokens[i+1]==='='||tokens[i+1]==='^^='){
+      }else if(peek()==='set'||tokens[i+1]==='='||tokens[i+1]==='^^='){
+        const explicit=peek()==='set';
+        if(explicit)i++;
         const slot=lookup(identifier());
         if(!slot.mutable)throw new TranspileError('E_IMMUTABLE_ASSIGNMENT');
+        if(!explicit && peek()==='=')throw new TranspileError('E_EXPLICIT_SET_REQUIRED');
         const compound=peek()==='^^=';
         if(compound&&slot.type!=='int')fail_type();
-        expect(compound?'^^=':'=');
+        expect(compound?'^^=':'<-');
         const rhs=typed(parse_expression(0,depth+1),slot.type);expect(';');
         const value=compound?{op:'^^',left:{kind:'local',slot:slot.id,type:'int'},right:rhs,type:'int'}:rhs;
         out.push({kind:'set',slot:slot.id,value});
