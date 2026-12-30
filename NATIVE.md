@@ -1,7 +1,7 @@
 # Native main preview
 
-The opt-in Node host compiles one import followed by a scalar main returning a
-binary i64 call. It uses the compiler lexer and sends signed integers as decimal
+The opt-in Node host compiles one import and a main returning an i64. The
+host uses the compiler lexer and sends signed integers as decimal
 strings to the Linux helper in atto-native-deps-abi.c. No generated source is
 evaluated. Normal compile and compileUntrusted have no native capability.
 
@@ -70,3 +70,17 @@ descriptor through child startup using procfs. Changing the configured path
 requires recompilation. Without workDir the helper inherits the existing
 working directory. This does not sandbox a library or validate the files
 inside the directory. Protect those files and the directory hierarchy.
+
+### Binary input
+
+```atto
+import store from "native:archive_store";
+pub fnc main(Bytes payload): int { return store.append_bytes_blocking(payload); }
+```
+
+Use the same project configuration with package `archive_store`, symbol
+`append_bytes_blocking`, signature `bytes->i64` and a private workDir.
+Call `await guest.main(new Uint8Array([0, 255, 128]))` to obtain the row
+ID as a bigint. Each call copies its non-shared Uint8Array before handing
+it to the helper on stdin. The host limit is 16 MiB, and the archive accepts
+up to 1 MiB per row. The scalar and byte grants are distinct.

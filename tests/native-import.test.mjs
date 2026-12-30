@@ -174,3 +174,67 @@ test('host workDir is private, stable, and pinned through spawn', {skip:process.
   await assert.rejects(program.main(),/E_NATIVE_WORKDIR/);
   assert.equal(existsSync(join(workDir,'records')),false);
 });
+
+const byteSource = 'import store from "native:archive"; pub fnc main(Bytes payload): int { return store.append_bytes_blocking(payload); }';
+const byteGrant = {profile:'regular',package:'archive',symbol:'append_bytes_blocking',signature:'bytes->i64'};
+
+test('byte imports use a distinct signature, exact parameter and immutable snapshot',async () => {
+  assert.deepEqual(lowerNativeMain(byteSource,byteGrant),
+    {package:'archive',symbol:'append_bytes_blocking',signature:'bytes->i64'});
+  for (const delta of [{profile:'tenant'},{signature:grant.signature}])
+    assert.throws(()=>lowerNativeMain(byteSource,{...byteGrant,...delta}),/E_NATIVE_DENIED/);
+  for (const invalid of [byteSource.replace('(payload)','(other)'),byteSource.replace('Bytes','int'),
+                         byteSource.replace('(payload)','(payload, 1)'),byteSource.replaceAll('payload','store')])
+    assert.throws(()=>lowerNativeMain(invalid,byteGrant),/E_NATIVE_SOURCE/);
+  assert.throws(()=>compileUntrusted(byteSource));
+  const policy = {...byteGrant,async invoke(pkg,fn,bytes) {
+    await delay(1);
+    assert.equal(pkg,'archive');
+    assert.equal(fn,'append_bytes_blocking');
+    assert.deepEqual([...bytes],[0,255,128]);
+    return 3n;
+  }};
+  const module = compileNativeMain(byteSource,policy);
+  const payload = Buffer.from([99,0,255,128,1]).subarray(1,4);
+  const pending = module.main(payload);
+  payload.fill(1);
+  assert.equal(await pending,3n);
+  const detached = new Uint8Array(1);
+  structuredClone(detached,{transfer:[detached.buffer]});
+  const huge = new Uint8Array(16777217);
+  Object.defineProperty(huge,'byteLength',{value:0});
+  for (const args of [[],[new Uint8Array(),0],[new Int8Array(1)],[''],[huge],[detached],
+                       [new Uint8Array(new SharedArrayBuffer(1))]])
+    await assert.rejects(module.main(...args),/E_NATIVE_BYTES/);
+  policy.profile = 'tenant';
+  await assert.rejects(module.main(payload),/E_NATIVE_DENIED/);
+});
+
+test('binary stdin, exact EOF, early pipe closure and cancellation', {
+  skip:process.platform !== 'linux', timeout:20000
+}, async t => {
+  const store = mkdtempSync(join(tmpdir(),'native-bytes-'));
+  t.after(()=>rmSync(store,{recursive:true,force:true}));
+  const helper = join(store,'helper');
+  const script = body => writeFileSync(helper,'#!/bin/sh\nset -eu\n'+body+'\n',{mode:0o700});
+  const compile = extra => compileNativeNodeMain(byteSource,{...byteGrant,mode:'standalone',
+    helper,store,digest:'a'.repeat(64),...extra});
+  script('test "$#" = 8; test "$6" = call-bytes; test "$7" = append_bytes_blocking; cat > "$5/bytes"; test "$(wc -c < "$5/bytes")" = "$8"; echo "$8"');
+  const module = compile();
+  const payload = Uint8Array.of(0,10,255,128,0);
+  assert.equal(await module.main(payload),5n);
+  assert.deepEqual(readFileSync(join(store,'bytes')),Buffer.from(payload));
+  assert.equal(await module.main(new Uint8Array()),0n);
+  const full = new Uint8Array(16777216);
+  assert.equal(await module.main(full),16777216n);
+  script('exec 0<&-; echo 1');
+  await assert.rejects(module.main(full),/E_NATIVE_IO/);
+  script('exec /bin/sleep 10');
+  const controller = new AbortController();
+  const pending = compile({signal:controller.signal}).main(full);
+  controller.abort();
+  await assert.rejects(pending,/E_NATIVE_CANCELLED/);
+  await assert.rejects(compile({timeoutMs:100}).main(full),/E_NATIVE_TIMEOUT/);
+  script('cat > /dev/null; echo 1');
+  assert.equal(await module.main(Uint8Array.of(0)),1n);
+});

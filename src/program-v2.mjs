@@ -799,7 +799,7 @@ class Parser {
       }
       const direct=this.invocationAt(i+1);
       const member=!direct&&['.','::'].includes(t[i+1]?.value)&&t[i+2]?.kind==='id';
-      const virtual=member&&['compose','and_then','partial','curry','call','arity'].includes(t[i+2].value);
+      const virtual=member&&['compose','and_then','partial','curry','call','arity','signature'].includes(t[i+2].value);
       // Only consume an explicit virtual path. Never claim a qualified
       // package/import path or manufacture a hole from a path separator.
       const suffix=t[i+3]?.value==='::'&&t[i+4]?.kind==='id'?t[i+4].value:null;
@@ -808,6 +808,12 @@ class Parser {
         if(suffix==='ref')fail('E_VIRTUAL_REFERENCE: cannot reference an intrinsic',t[i+4]);
         if(['call','do','ref'].includes(t[i+2].value)||!['call','do'].includes(suffix))
           fail('E_VIRTUAL_CHAIN: complete the operation before another selection',t[i+4]);
+      }
+      if(scoped&&virtual&&t[i+2].value==='signature'){
+        for(let j=i;j<i+(suffix?4:2);j++){
+          if(t[j].line!==t[j+1].line||t[j].col+t[j].value.length!==t[j+1].col)
+            fail('E_VIRTUAL_PATH: expected contiguous signature operation',t[j]);
+        }
       }
       const chain=virtual&&suffix==='call';
       const explicit=member&&this.invocationAt(i+3);
@@ -831,10 +837,28 @@ class Parser {
         return this.expression(0,{kind:'call',qualifier,name,args,...(viaScope?{virtualPath:true}:{})},true);
       }
     }
-    if(t[i].value==='new'||(t[i+1]?.value==='.'&&t[i+3]?.value==='::'&&t[i+4]?.value==='call')){
+    if(t[i].value==='new'||(t[i+1]?.value==='::'&&t[i+2]?.value==='new'&&t[i+3]?.value==='(')||(t[i+1]?.value==='.'&&t[i+3]?.value==='::'&&t[i+4]?.value==='call')){
       const saved=this.invocationRoot;
       this.invocationRoot=i;
       try{return this.expression(0,null,true);}finally{this.invocationRoot=saved;}
+    }
+    // Only claim an expression root or a group. A leading operator stays
+    // with the ordinary expression grammar. No overload lookup is needed.
+    const root=t[i],dotted=t[i+1]?.value==='.'&&t[i+2]?.kind==='id';
+    const callee=dotted?t[i+2]:root,first=t[i+(dotted?3:1)];
+    if(root.kind==='id'&&!GENERATOR_RESERVED.has(root.value)&&
+       !['true','false','new','not','copy!','copy!!','trap','take','borrow','share'].includes(root.value)&&
+       (!dotted||!['apply','do'].includes(callee.value))&&first&&
+       (first.line>callee.line||first.col>callee.col+callee.value.length)&&
+       (['int','float','localString','symbol','pipeString'].includes(first.kind)||
+        ['true','false'].includes(first.value)||first.kind==='id'&&!GENERATOR_RESERVED.has(first.value)&&
+        !['eq','neq','is','as','matches','and','or','ashr','then','else','end','fi'].includes(first.value))){
+      const name=this.name();
+      let member=name;
+      if(dotted){this.expect('.');member=this.name();}
+      const args=this.argumentsAfterOpen('root');
+      if(![';',')'].includes(this.peek().value))fail('expected end of bare invocation',this.peek());
+      return {kind:'call',qualifier:dotted?name:null,name:member,args};
     }
     return this.legacyRootExpression();
   }
@@ -864,7 +888,7 @@ class Parser {
     for(const token of this.tokens.slice(start,end)){
       if(token.kind==='sym'&&['(','[','{'].includes(token.value))depth++;
       else if(token.kind==='sym'&&[')',']','}'].includes(token.value))depth--;
-      else if(depth===0&&(token.line!==line||['|>','<|'].includes(token.value)))
+      else if(depth===0&&((line!=='root'&&token.line!==line)||['|>','<|'].includes(token.value)))
         fail('E_BARE_INTRINSIC: group pipeline or multiline argument',token);
     }
   }
@@ -873,9 +897,16 @@ class Parser {
     if(bareLine!==null||!this.eat(')')) {
       do {
         if(args.length>=128)fail('argument limit',this.peek());
-        if(bareLine!==null&&this.peek().line!==bareLine)fail('E_BARE_INTRINSIC: same-line argument required',this.peek());
+        if(bareLine!==null&&bareLine!=='root'&&this.peek().line!==bareLine)fail('E_BARE_INTRINSIC: same-line argument required',this.peek());
         const start=this.i;
         let name=null;
+        // Preserve a candidate second-position Product for Fnc.apply or
+        // its lexical alias. Only checked library resolution consumes it.
+        if(bareLine===null&&allowSlots==='candidate'&&args.length===1&&
+           args[0].expr.kind==='variable'&&(this.peek().value==='{'||this.immediateApplyTupleAhead())){
+          args.push({name:null,expr:{kind:'libraryProduct',...this.immediateApplyProduct()}});
+          return args;
+        }
         if(allowSlots&&(this.eat('$')||(allowSlots==='partial'&&this.eat('::')))){
           if(![',',')',...(bareLine===null?[]:[';'])].includes(this.peek().value))
             fail('E_PARTIAL_SLOT: $ must occupy a whole slot',this.peek());
@@ -1223,7 +1254,7 @@ class Parser {
     const hasPrefix=returnFirst||angleReturn;
     let arrow=hasPrefix?false:this.eat('->');
     if(!hasPrefix&&!arrow)this.expect(':');
-    let returnType=angleReturn?angleType:returnFirst?requestedReturnType:this.eat('void')?'void':this.eat('infer')?'infer':this.valueType(true);
+    let returnType=angleReturn?angleType:returnFirst?requestedReturnType:this.eat('void')?'void':this.eat('infer')?'infer':this.eat('string')?'string':this.valueType(true);
     // Post-type arrow is part of the canonical name-first header.
     if(!hasPrefix&&!arrow)arrow=this.eat('->');
     if(hasPrefix && ['->',':'].includes(this.peek().value))
@@ -1493,6 +1524,16 @@ class Parser {
         const typed=prefixTyped||suffixTyped;
         const localType=typed?'int':'inferredInt';
         statements.push({kind:'local',name,init,immutablePairAlias:!typed&&!constMut,constPairAlias:!constMut,localType,writable:false,taskWritable:false,lexicalLet:false,bindingTransfer:false});
+      } else if(this.peek().value==='let'&&this.tokens[this.i+1]?.kind==='id'&&
+                this.tokens[this.i+2]?.value==='='&&this.tokens[this.i+3]?.value==='new'){
+        // A fresh receiver only. The closed local plan rejects reassignment,
+        // effects and escape. Do not grant it scalar or const-binding privileges.
+        if(depth!==0)fail('LOCAL_BRANCH_SCOPE_UNSUPPORTED',this.peek());
+        this.i++;
+        const name=this.name();this.expect('=');
+        const init=this.expression();this.expect(';');
+        if(init.kind!=='newClass'||init.args.length)fail('expected a fresh fieldless receiver');
+        statements.push({kind:'local',name,init,localType:'receiver'});
       } else if(this.peek().value==='val'||this.peek().value==='const'||
                  (this.peek().value==='int'&&this.tokens[this.i+1]?.kind==='id'&&this.tokens[this.i+2]?.value==='=')||
                  (this.peek().value==='let'&&((this.tokens[this.i+1]?.value==='mut'&&this.tokens[this.i+2]?.value==='int')||['int','bool','string'].includes(this.tokens[this.i+1]?.value)||this.literalDenotations.has(this.tokens[this.i+1]?.value)||this.scalarDenotations.has(this.tokens[this.i+1]?.value)||
@@ -1922,7 +1963,7 @@ class Parser {
         case 'newClass':for(const arg of expr.args)add(arg.expr??arg);break;
         case 'methodCall':
           add(expr.receiver);for(const arg of expr.args)add(arg.expr??arg);break;
-        case 'call':case 'intrinsic':for(const arg of expr.args)add(arg.expr??arg);break;
+        case 'libraryProduct':case 'call':case 'intrinsic':for(const arg of expr.args)add(arg.expr??arg);break;
         case 'match':case 'adtMatch':
           add(expr.subject);
           for(const arm of expr.arms)add(arm.body);
@@ -2631,9 +2672,15 @@ class Parser {
     if(this.peek().value==='await')
       fail('E_SUSPEND: await requires a susp/suspends callable',this.peek());
     if(this.eat('!')||this.eat('¬')||this.eat('not'))return {kind:'not',inner:this.expression(30)};
-    if(this.eat('new')){
-      const explicitRoot=this.invocationRoot===this.i-1;
+    // Both construction spellings enter the checked newClass path.
+    const qualified=this.peek().kind==='id'&&this.tokens[this.i+1]?.value==='::';
+    if(qualified&&this.tokens[this.i+2]?.value==='make')
+      fail('::make requires a value struct',this.peek());
+    const virtualNew=qualified&&this.tokens[this.i+2]?.value==='new';
+    if(virtualNew||this.eat('new')){
+      const explicitRoot=this.invocationRoot===(virtualNew?this.i:this.i-1);
       const className=this.name();
+      if(virtualNew){this.expect('::');this.expect('new');}
       this.expect('(');
       let receiver={kind:'newClass',name:className,args:this.argumentsAfterOpen()};
       while(this.eat('.')){
@@ -2695,6 +2742,12 @@ class Parser {
     const first=this.name();
     let qualifier=null, symbol=first;
     if(this.eat('.')) {qualifier=first; symbol=this.name();}
+    if(qualifier==='Fnc'&&this.peek().value==='::'&&this.tokens[this.i+1]?.value==='arity'){
+      this.i+=2;
+      const args=this.virtualArgs(false,false);
+      if(args.length)fail('E_VIRTUAL_ARITY: expected zero operands',token);
+      return {kind:'planArity',target:{kind:'methodRef',receiver:{kind:'variable',name:qualifier},name:symbol}};
+    }
     if(qualifier!==null&&this.scopedCallAhead()){
       this.i+=2;
       return {kind:'call',qualifier,name:symbol,args:this.virtualArgs(false,callRoot)};
@@ -2738,7 +2791,10 @@ class Parser {
       // receiver resolution until the ordinary semantic checker has scope.
       return {kind:'call',qualifier,name:symbol,...product};
     }
-    const args=this.argumentsAfterOpen(null,qualifier!==null&&['partial','curry'].includes(symbol)&&symbol);
+    // Local aliases can denote Fnc.partial or Fnc.curry. Record a candidate
+    // dollar slot here. The checked plan must consume every candidate.
+    const args=this.argumentsAfterOpen(null,qualifier===null||(qualifier==='Fnc'&&symbol==='apply')?'candidate':
+      ['partial','curry'].includes(symbol)&&symbol);
     if(qualifier!==null&&!args.length&&['curry','partial','call'].includes(symbol))
       return {kind:'call',qualifier,name:symbol,args,emptyParens:true};
     if(explicitGeneric)return {kind:'call',qualifier,name:symbol,args,explicitGeneric,genericLabel};
@@ -4921,6 +4977,7 @@ function emitProgram(program, options) {
     }
     else if(returnType==='void')out.push('return;');
     else if(check)out.push('return '+check+'('+emitExpr(fn.body)+');');
+    else if(returnType==='string'&&fn.body.kind==='string')out.push('return '+emitExpr(fn.body)+';');
     else if(returnType==='result<int,string>'&&!fn.pub)out.push('return '+emitExpr(fn.body)+';');
     else fail('unsupported portable return type');
     out.push('}');

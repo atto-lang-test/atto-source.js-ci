@@ -5,12 +5,12 @@ import {isAbsolute} from 'node:path';
 import {compileNativeMain} from './compiler.mjs';
 
 // A rejected operation must not release capacity while its helper still runs.
-function run(executable, args, signal, timeoutMs, cwd) {
+function run(executable, args, signal, timeoutMs, cwd, input) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     let child;
     try {
-      child = spawn(executable, args, {cwd, env:{}, stdio:['ignore','pipe','pipe']});
+      child = spawn(executable, args, {cwd, env:{}, stdio:[input === undefined ? 'ignore' : 'pipe','pipe','pipe']});
     } catch {
       return reject(new Error('E_NATIVE_SPAWN'));
     }
@@ -19,6 +19,7 @@ function run(executable, args, signal, timeoutMs, cwd) {
     function stop(error) {
       if (failure) return;
       failure = error;
+      child.stdin?.destroy();
       child.stdout.destroy();
       child.stderr.destroy();
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
@@ -35,10 +36,22 @@ function run(executable, args, signal, timeoutMs, cwd) {
         else if (pipe === child.stdout) chunks.push(chunk);
       });
     }
+    if (child.stdin) {
+      // An admission failure or cancellation may close the reading end
+      // before input drains. Observe EPIPE even after the close event.
+      const writeFailed = () => stop(new Error('E_NATIVE_IO'));
+      child.stdin.on('error',writeFailed);
+      try {
+        child.stdin.end(input, error => { if (error) writeFailed(); });
+      } catch {
+        writeFailed();
+      }
+    }
     child.once('close',(code) => {
       clearTimeout(timer);
       subscription?.[Symbol.dispose]();
       if (failure) return reject(failure);
+      if (child.stdin && !child.stdin.writableFinished) return reject(new Error('E_NATIVE_IO'));
       if (code !== 0) return reject(new Error('E_NATIVE_EXIT '+code));
       const output = Buffer.concat(chunks).toString('latin1');
       if (!/^(?:0|-?[1-9][0-9]{0,18})\n$/.test(output))
@@ -143,8 +156,10 @@ export function compileNativeNodeMain(source, config) {
       active++;
       if (shared) shared.active++;
       try {
+        const bytes = signature === 'bytes->i64';
+        const action = bytes ? ['call-bytes', fn, String(a.byteLength)] : ['call', fn, String(a), String(b)];
         return await withWorkDir(workDir,identity,cwd =>
-          run(executable,[...prefix,'call',fn,String(a),String(b)],signal,timeoutMs,cwd));
+          run(executable,[...prefix,...action],signal,timeoutMs,cwd,bytes ? a : undefined));
       } finally {
         active--;
         if (shared) {
