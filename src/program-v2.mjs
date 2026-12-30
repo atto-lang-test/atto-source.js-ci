@@ -1,3 +1,4 @@
+import {lowerClosedReceiver} from './closed-receiver.mjs';
 import {lowerForwarding} from './callback-forwarding.mjs';
 import {readScalarReceiver,lowerScalarReceivers} from './scalar-receiver.mjs';
 import {booleanInstructions} from './text-pattern-v1.mjs';
@@ -5789,7 +5790,8 @@ function admitUnusedRefinementsBeforeCheckedUnwrap(tokens){
 }
 
 export function compileToProgramIRV2(source, options) {
-  const sourceTokens=tokenize(source,false,false,options?.stdout===true,true,true,true);
+  const rawTokens=tokenize(source,false,false,options?.stdout===true,true,true,true);
+  const sourceTokens=lowerClosedReceiver(new Parser(rawTokens),fail);
   const transfers=new Set(sourceTokens.filter(t=>t.kind==='captureTake'));
   checkSession(sourceTokens,fail);
   const forwarded=lowerForwarding(sourceTokens,fail,name=>GENERATOR_RESERVED.has(name)||isProtectedPreludeIdentity(name));
