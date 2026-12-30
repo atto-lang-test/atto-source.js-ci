@@ -155,3 +155,17 @@ test('typed switch observes the active arm and preserves a manually written sink
     assert.throws(() => compile(guest.replace(a,b)), CompileError);
   }
 });
+
+test('chained computeds publish to both sinks and preserve equal-value overrides', async () => {
+  const guest = await readFile(new URL('fixtures/reactive-multi.atto', import.meta.url), 'utf8');
+  const first = guest.replace('return second.get();', 'return first.get();');
+  assert.deepEqual(await run(guest), [42n,42n]);
+  assert.deepEqual(await run(first), [14n,14n]);
+  const override = 'count.set(7); first.set(9); second.set(11); count.set(7);';
+  assert.deepEqual(await run(guest.replace('count.set(7);', override)), [11n,11n]);
+  assert.deepEqual(await run(first.replace('count.set(7);', override)), [9n,9n]);
+  // Only the second derived value stays equal on a distinct source write.
+  const cutoff = guest.replace('* 3', '* 0').replace('count.set(7);', 'second.set(11); count.set(7);');
+  assert.deepEqual(await run(cutoff), [11n,11n]);
+  assert.deepEqual(await run(cutoff.replace('return second.get();', 'return first.get();')), [14n,14n]);
+});
