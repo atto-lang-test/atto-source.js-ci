@@ -87,7 +87,7 @@ class Reader{
   ownerName(n=this.name()){
     if(!this.templates.has(n))return n;
     this.need('<');
-    const arg=this.peek();
+    const arg=this.ownerVar&&this.peek()===this.ownerVar?this.ownerArg:this.peek();
     demand(scalar(arg),'expected explicit scalar type argument');
     this.i++;this.need('>');
     return n+'<'+arg+'>';
@@ -730,7 +730,9 @@ class Reader{
         this.need('make');
         if(this.peek()==='{')return this.shapeValue(o);
       }
-      this.need('(');const layout={named:false},arity=this.constructorArity(layout);
+      this.need('(');
+      demand(o.ctors.length,'constructor identity');
+      const layout={named:false},arity=this.constructorArity(layout);
       const args=this.callArgs((prior,label)=>this.constructorOperand(o,prior,arity,label,layout));
       code=this.emitCall(this.resolveCall(o,'constructor',args),args);
     }

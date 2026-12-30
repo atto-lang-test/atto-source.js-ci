@@ -107,3 +107,40 @@ test('method type variables are scoped, inferred and checked identically out of 
   assert.throws(()=>build(src.replace('return a;','return a+1;')),/operand types/);
   assert.throws(()=>build(src.replace('pick(0,true)','pick(true,0)')),/argument type/);
 });
+test('field-only owners reject contextual constructor operands before label lookup',async()=>{
+  for(const [decl,type] of [['Box<T> { T x; }','Box<int>'],['Box { int x; }','Box']]){
+    const prefix='define struct '+decl+' fnc main():int{const '+type+' b='+type+'::make';
+    const program=args=>prefix+args+';return b.x;}';
+    for(const args of ['(x:make {n:42})','(42)','()'])
+      assert.throws(()=>build(program(args)),/^Error: E_ATTACHED_STRUCT: constructor identity/);
+    assert.equal(await run(program('{42}')),42n);
+  }
+});
+test('nested scalar specialization preserves nominal identity and shape bypass',async()=>{
+  const src=`define struct Box<T>{T x;} with {constructor(T x){self.x=x;}}
+    define struct Pair<U>{Box<U> item;}
+    fnc main():int{
+      const Pair<bool> q=Pair<bool>::make{Box<bool>::make{false}};
+      const Pair<int> p=Pair<int>::make{Box<int>::make{42}};
+      return p.item.x;
+    }`;
+  assert.equal(await run(src),42n);
+  for(const bad of [src.replace('Box<int>::make{42}','Box<bool>::make{true}'),
+      src.replace('Box<U>', 'Box<V>'),src.replace('Box<U>', 'Box<Box<U>>')])
+    assert.throws(()=>build(bad),/E_ATTACHED_STRUCT/);
+  const bypass='define struct Tag<T>{int n;} with {constructor(int x){self.n=1;}} fnc main():int{let a=Tag<bool>::make(41);let b=Tag<bool>::make{41};return a.n+b.n;}';
+  assert.equal(await run(bypass),42n);
+});
+test('same variable spelling in separate overloads has independent scope',()=>{
+  const src='define struct A {int n;} with {mtd pick<T>(T a,int b):int{return b;} mtd pick<T>(bool a,T b):int{return 1;}} fnc main():int{return 0;}';
+  assert.throws(()=>build(src),/overlapping generic signature/);
+});
+test('generic dispatch at the 64-member budget is declaration-order independent',async()=>{
+  const suffixes=words(6,alphabet);
+  const members=suffixes.map((s,i)=>method({word:'t'+s},i));
+  const call='b'+suffixes[62];
+  // The constructor uses one of the 64 member slots.
+  for(const order of [members.slice(0,63),members.slice(0,63).reverse()])
+    assert.equal(await run(program(order.join(''),call)),62n);
+  assert.throws(()=>build(program(members.join(''),call)),/member limit/);
+});
