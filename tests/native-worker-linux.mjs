@@ -8,7 +8,7 @@ import {pathToFileURL} from 'node:url';
 import {spawnNodeActor} from '../src/actor-host.node.mjs';
 import {compileNativeNodeMain,openSupervisedNativeWorker,createNativeBudget} from '../src/native-host.node.mjs';
 
-const [root,manager] = process.argv.slice(2);
+const [root,manager,legacy] = process.argv.slice(2);
 const dir = mkdtempSync(join(tmpdir(),'atto-worker-'));
 const workDir = join(dir,'data'), store = join(dir,'store');
 const budget = createNativeBudget(1);
@@ -68,6 +68,27 @@ try {
   assert.equal(await next.worker.call(op(1)),1n);
   assert.equal(await next.worker.call(verify),3n);
   assert.equal(await next.worker.call(op(2)),2n);
+  const u64 = value => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigInt64LE(value);
+    return bytes;
+  };
+  const prepare = () => next.worker.call(op(5));
+  const check = (token,expected) => next.worker.call(op(6,...u64(token),...u64(1n),...expected));
+  const release = token => next.worker.call(op(7,...u64(token)));
+  const token = await prepare();
+  assert(token > 0n);
+  // A failed comparison must reset and clear the SQLite statement, without
+  // invalidating the handle or retaining any previous payload.
+  await assert.rejects(check(token,op(0,255,129)),/E_NATIVE_CALL/);
+  assert.equal(await check(token,op(0,255,128)),3n);
+  assert.equal(await release(token),1n);
+  const renewed = await prepare();
+  assert(renewed > 0n && renewed !== token);
+  await assert.rejects(check(token,op(0,255,128)),/E_NATIVE_CALL/);
+  await assert.rejects(release(token),/E_NATIVE_CALL/);
+  assert.equal(await check(renewed,op(0,255,128)),3n);
+  assert.equal(await release(renewed),1n);
   assert.equal(await next.worker.call(op(4)),1n);
   await next.worker.close();
   assert.equal(await next.decision,'stop');
@@ -107,9 +128,33 @@ pub fnc main(Bytes payload): int {
   writeFileSync(manifest,declared);
   assert.equal(await program.main(op()),0n);
   assert.equal(await program.main(new Uint8Array(1048576)),1048576n);
-  const explicit = compileNativeNodeMain(source.replace('defer db.close();','')
-    .replace('return db.verify_blocking(row, payload);','db.close(); return row;'),policy);
+  const explicitSource = source.replace('defer db.close();','')
+    .replace('return db.verify_blocking(row, payload);','db.close(); return row;');
+  const explicit = compileNativeNodeMain(explicitSource,policy);
   assert.equal(await explicit.main(op(99)),6n);
+  const prepared = source.replace('return db.verify_blocking(row, payload);',
+    `const NativeHandle<store.Statement> stmt = db.prepare_verify_blocking();
+  defer stmt.close();
+  const int size = stmt.verify_blocking(row, payload);
+  return stmt.verify_blocking(row, payload);`);
+  const scoped = compileNativeNodeMain(prepared,policy);
+  assert.equal(await scoped.main(op(0,255,0,128)),4n);
+  assert.equal(await scoped.main(op()),0n);
+  assert.equal(await scoped.main(new Uint8Array(1048576)),1048576n);
+  if (legacy) {
+    const oldDigest = createHash('sha256').update(readFileSync(legacy)).digest('hex');
+    const oldDir = join(dir,'legacy');
+    mkdirSync(oldDir,{mode:0o700});
+    writeFileSync(manifest,base+'[native]\narchive_store="'+oldDigest+'"\n');
+    execFileSync(manager,[manifest,'--profile','regular','--allow-native','archive_store',oldDigest,
+      '--host',helper,store,'install',legacy]);
+    const oldPolicy = {...policy,digest:oldDigest,workDir:oldDir};
+    await assert.rejects(compileNativeNodeMain(prepared,oldPolicy).main(op(1)),/UNSUPPORTED_STATEMENT/);
+    assert(!existsSync(join(oldDir,'events.db')));
+    assert.equal(await compileNativeNodeMain(explicitSource,oldPolicy).main(op(1)),1n);
+    console.log('Legacy image refused prepared operations before any write and still accepted ordinary calls');
+  }
+  console.log('Prepared child reuse, failed comparison recovery, stale generation and deferred close passed');
   console.log('Scoped native source, snapshot, contention, grant failure and reacquisition passed');
   console.log('Worker crash, actor notification, replacement, stale handle and SQLite reopen passed');
 } finally {

@@ -162,3 +162,34 @@ AggregateError. Cleanup does not roll back committed writes.
 
 Run `node --test tests/native-handle.test.mjs` for lifetime checks and the
 Linux integration command above for real SQLite and supervisor coverage.
+
+### Dependent statement lifetime
+
+The archive profile also supports a single live prepared verifier.
+A statement borrows its connection until the statement is finalized.
+
+```atto
+import store from "native:archive_store";
+pub fnc main(Bytes payload): int {
+  const db = store.open_blocking();
+  defer db.close();
+  const NativeHandle<store.Statement> stmt = db.prepare_verify_blocking();
+  defer stmt.close();
+  const int row = db.append_blocking(payload);
+  return stmt.verify_blocking(row, payload);
+}
+```
+
+The compiler also accepts an inferred statement type. Declare the parent's
+defer before preparing a child. An explicit statement close permits a new
+binding with a fresh identity. Closing the parent while the statement is live,
+using a retired binding, or copying either handle fails compilation. The
+64-operation limit counts preparation and explicit child release. Deferred
+cleanup runs child first, continues after errors and preserves failures in
+order. The worker checks the statement generation on every use and release.
+
+Programs using prepared verification check the adapter feature bit before
+opening SQLite. Existing programs still work with earlier session images.
+To exercise the compatibility test, pass an older archive_store.so as the
+optional third argument to tests/native-worker-linux.mjs. The default tests
+in tests/native-dependent.test.mjs include a bounded lifetime model.
