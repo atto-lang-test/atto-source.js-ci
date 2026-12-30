@@ -1808,10 +1808,24 @@ class Parser {
           // Keyword-delimited conditionals alone own their fi.
           if(head!=='if')this.expect('do');
           else if(!this.eat('do')&&!this.eat('then')){this.expect(';');this.expect('do');}
-          const yes=this.statementSequence(['else','fi'],depth+1);
-          const no=this.eat('else')?this.statementSequence(['fi'],depth+1):[];
+          const arms=[];
+          let guard=condition;
+          for(;;){
+            const yes=this.statementSequence(['elif','else','fi'],depth+1);
+            arms.push({condition:guard,yes});
+            if(!this.eat('elif'))break;
+            if(arms.length>=127)fail('conditional arm limit',this.peek(),'E_VALUE_ARM');
+            guard=this.expression();
+            this.expect('do');
+          }
+          let tail=[];
+          if(this.eat('else')){
+            this.eat('do');
+            tail=this.statementSequence(['fi'],depth+1);
+          }
           this.expect('fi');
-          statements.push({kind:'branch',condition,yes,no});
+          for(let i=arms.length-1;i>=0;i--)tail=[{kind:'branch',...arms[i],no:tail}];
+          statements.push(tail[0]);
         }
        } else if(this.peek().kind==='id'||this.peek().kind==='int'||this.peek().value==='('){
         const expr=this.bareRootExpression();
@@ -2233,7 +2247,12 @@ class Parser {
       }else{
         if(functions.length+generators.length>=512)fail('declaration budget exceeded',this.peek());
         if(this.generatorStart())generators.push(this.generator(null));
-        else functions.push(this.functions(null));
+        else if(this.eat('pure')){
+          if(this.peek().value!=='fnc')fail('pure requires fnc',this.peek(),'E_IF_EFFECT');
+          const fn=this.functions(null);
+          if(fn.genericParameter||fn.throws||!fn.body)fail('unsupported pure declaration',this.peek(),'E_IF_EFFECT');
+          functions.push({...fn,pureDeclaration:true});
+        }else functions.push(this.functions(null));
       }
     }
     if((this.scalarDenotations.size||this.literalDenotations.size)&&(classes.length||modules.length||generators.length||exportDeclarations.length))
@@ -2544,19 +2563,14 @@ class Parser {
             const invert=this.tokens[this.i++].value!=='if';
             let condition=this.receiverPredicate(left);
             if(invert)condition={kind:'not',inner:condition};
-            this.expect('then');
-            const yes=this.expression();
-            this.expect('else');
-            const no=this.expression();
-            this.expect('fi');
-            left={kind:'if',condition,yes,no};
+            left=this.valueChain(condition);
           }else if(this.peek().value==='?'||this.receiverPredicateStarts()){
             left=this.receiverPredicate(left);
             if(this.eat('?')){
               const yes=this.ternaryArm(0);
               this.expect(':');
               const no=this.ternaryArm(1);
-              left={kind:'if',condition:left,yes,no};
+              left={kind:'if',valueRegion:true,condition:left,yes,no};
             }
           }else{
             // Program-v2 admits named root/module calls; no computed callees.
@@ -2596,7 +2610,7 @@ class Parser {
           const yes=this.ternaryArm(0);
           this.expect(':');
           const no=this.ternaryArm(1); // right associative, branches remain lazy
-          left={kind:'if',condition:left,yes,no};
+          left={kind:'if',valueRegion:true,condition:left,yes,no};
           continue;
         }
         // Word operators lower to already-validated typed comparisons and
@@ -2637,6 +2651,57 @@ class Parser {
     const op=this.tokens[this.i++].value;
     const right=this.expression(['<','>','<=','>='].includes(op)?10:9);
     return {kind:'compare',op:op==='eq'?'==':op==='neq'?'!=':op,left,right};
+  }
+  valueChain(condition) {
+    const arms=[];
+    for(;;){
+      this.expect('then');
+      arms.push({condition,yes:this.valueArm()});
+      if(!this.eat('elif'))break;
+      if(arms.length>=127)fail('conditional arm limit',this.peek(),'E_VALUE_ARM');
+      condition=this.expression();
+    }
+    this.expect('else');
+    let no=this.valueArm();
+    this.expect('fi');
+    for(let i=arms.length-1;i>=0;i--)no={kind:'if',valueRegion:true,...arms[i],no};
+    return no;
+  }
+  valueArm() {
+    const prefix=[];
+    const atEnd=()=>['elif','else','fi'].includes(this.peek().value);
+    for(;;){
+      if(prefix.length>32)fail('conditional arm prefix limit',this.peek(),'E_VALUE_ARM');
+      if(atEnd()||['do','return','^'].includes(this.peek().value))
+        fail('conditional arm requires a final expression',this.peek(),'E_VALUE_ARM');
+      if(this.eat('const')){
+        const localType=this.peek().value;
+        if(!['int','bool'].includes(localType))fail('immutable int or bool required',this.peek(),'E_VALUE_ARM');
+        this.i++;
+        const name=this.name();
+        if(GENERATOR_RESERVED.has(name)||isProtectedPreludeIdentity(name))
+          fail('reserved arm local',this.peek(),'E_VALUE_ARM');
+        this.expect('=');
+        const init=this.expression();
+        this.expect(';');
+        prefix.push({kind:'local',name,localType,init});
+        continue;
+      }
+      if(['let','val','set','await','task','defer'].includes(this.peek().value)||
+         (this.peek().kind==='id'&&this.tokens[this.i+1]?.value==='='))
+        fail('effect in value conditional',this.peek(),'E_IF_EFFECT');
+      let body=this.expression();
+      const comma=this.eat(','), semi=!comma&&this.eat(';');
+      if(atEnd()){
+        if(comma)fail('missing value after comma',this.peek(),'E_VALUE_ARM');
+        for(let i=prefix.length-1;i>=0;i--)body={...prefix[i],body};
+        return body;
+      }
+      if(!comma&&!semi)fail('expected arm separator or else',this.peek(),'E_VALUE_ARM');
+      // A non-source name prevents a discarded value from capturing a user
+      // binding. An ordinary IR local preserves checked faults and ordering.
+      prefix.push({kind:'local',name:'#discard/'+this.i,localType:'int',init:body});
+    }
   }
   ternaryArm(min) {
     if(!this.eat('{'))return this.expression(min);
@@ -2781,14 +2846,10 @@ class Parser {
     // Canonical prefix conditional expression; statement conditionals still
     // belong to statementSequence. Reuse the checked lazy typed if IR and
     // expression recursion budget. No new lowering or unchecked select.
-    if(this.eat('if')){
+    if(['if','unless','ifnot'].includes(this.peek().value)){
+      const invert=this.tokens[this.i++].value!=='if';
       const condition=this.expression();
-      this.expect('then');
-      const yes=this.expression();
-      this.expect('else');
-      const no=this.expression();
-      this.expect('fi');
-      return {kind:'if',condition,yes,no};
+      return this.valueChain(invert?{kind:'not',inner:condition}:condition);
     }
     if(this.eat('copy!')||this.eat('copy!!'))return {kind:'scalarCopy',inner:this.expression(30)};
     if(this.peek().kind==='id' && this.peek().value==='spawn' && this.tokens[this.i+1]?.kind==='id')
@@ -3968,7 +4029,17 @@ function resolveProgram(parsed, indexLocals) {
     const result=(['taskSet','taskDeferInt'].includes(n.kind)&&n.name===name)||Object.values(n).some(v=>taskWrites(v,name));
     byName.set(name,result);return result;
   }
+  // Source-only obligations, deliberately absent from portable IR.
+  const valueRoots=[],writes=new WeakSet();
   function resolve(expr,owner,depth=0,bindings=[]) {
+    const node=resolveNode(expr,owner,depth,bindings);
+    if(expr.valueRegion)valueRoots.push(node);
+    if(expr.scalarSet||expr.transferSet||expr.rebind||expr.taskRebind||expr.literalRebind||
+       expr.kind==='inlineScalarTask')
+      writes.add(node);
+    return node;
+  }
+  function resolveNode(expr,owner,depth,bindings) {
     if(++nodeCount>MAX_TOKENS || depth>MAX_DEPTH) fail('IR node/depth budget exceeded');
     if(['planArity','functionRef','methodRef','transform','invokePlan'].includes(expr.kind))
       fail('E_STATIC_CALLABLE: callable must be consumed in a supported local chain');
@@ -4770,8 +4841,10 @@ function resolveProgram(parsed, indexLocals) {
     }
   }
   const resolved=functions.map(fn=>{
-    const {genericParameter,...concrete}=fn;
-    return {...concrete,body:fn.body===null?null:resolve(fn.body,fn)};
+    const {genericParameter,pureDeclaration,...concrete}=fn;
+    const body=fn.body===null?null:resolve(fn.body,fn);
+    if(pureDeclaration)valueRoots.push(body);
+    return {...concrete,body};
   });
   const resolvedGenerators=generators.map(gen=>({
     ...gen,yields:gen.yields.map(expr=>resolve(expr,gen))
@@ -4785,6 +4858,38 @@ function resolveProgram(parsed, indexLocals) {
       })
     }))
   }));
+  // Inspect the resolved target rather than trusting an annotation or name.
+  // Iterate to avoid recursive graph expansion, including in constant-dead arms.
+  const seenPure=new WeakSet();
+  while(valueRoots.length){
+    const e=valueRoots.pop();
+    if(!e||writes.has(e))fail('mutation, task or unknown effect in value conditional',null,'E_IF_EFFECT');
+    if(seenPure.has(e))continue;
+    seenPure.add(e);
+    switch(e.kind){
+      case 'int':case 'float':case 'bool':case 'symbol':case 'string':case 'param':
+      case 'capture':case 'boolCapture':case 'floatCapture':case 'stringCapture':
+      case 'optionCapture':case 'optionBoolCapture':case 'resultCapture':break;
+      case 'neg':case 'not':case 'floatNeg':case 'refinementCheck':case 'i32Check':
+        valueRoots.push(e.inner);break;
+      case 'binary':case 'floatBin':case 'compare':case 'boolCompare':case 'numericCompare':
+      case 'stringCompare':case 'symbolCompare':valueRoots.push(e.left,e.right);break;
+      case 'if':valueRoots.push(e.condition,e.yes,e.no);break;
+      case 'local':case 'boolLocal':case 'floatLocal':case 'stringLocal':
+      case 'optionLocal':case 'optionBoolLocal':case 'resultLocal':
+        valueRoots.push(e.init,e.body);break;
+      case 'match':case 'adtMatch':
+        valueRoots.push(e.subject,...e.arms.map(a=>a.body));break;
+      case 'intrinsic':valueRoots.push(...e.args);break;
+      case 'call':case 'namedCall':{
+        const target=resolved[e.target];
+        if(!target||target.kind!=='fnc'||target.throws||!target.body)
+          fail('unverified conditional callee',null,'E_IF_EFFECT');
+        valueRoots.push(target.body,...e.args);break;
+      }
+      default:fail('unverified effect in value conditional: '+e.kind,null,'E_IF_EFFECT');
+    }
+  }
   const graph=resolved.map(()=>new Set());
   function inspect(expr,owner) {
     if(expr===null)return; // Pure void bodies contain no calls or effects.
