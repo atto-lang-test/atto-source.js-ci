@@ -17,7 +17,7 @@ outcome without resolving it via a provider-specific durable operation ID.
 Quiescence depends on provider and body settlement. This adapter has no
 network transport, guest ABI or durable journal of its own.
 
-runTransition accepts a precompiled synchronous (i64, i64) -> i64 export.
+runTransition accepts a precompiled or Worker-dispatched (i64, i64) -> i64 export.
 The trusted provider supplies a snapshot with bigint revision and value.
 It must publish against exactly the snapshot revision and live grant in one
 storage operation. The provider defines the initial value for absent data.

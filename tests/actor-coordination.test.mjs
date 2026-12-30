@@ -109,3 +109,43 @@ test('retirement during snapshot read prevents transition and releases grant',as
   await assert.rejects(result,{name:'AbortError'});
   assert.deepEqual(trace,['claim1','release1']);
 });
+
+test('a late actor reply cannot publish after retirement', async()=>{
+  const gate=Promise.withResolvers(), started=Promise.withResolvers();
+  const {coordinator:c,trace}=setup({snapshot:()=>({revision:9n,value:65n})});
+  const result=c.runTransition(job(1),(balance,delta)=>{
+    started.resolve();
+    return gate.promise.then(()=>balance+delta);
+  },5n);
+  await started.promise;
+  c.retire(7,1);
+  gate.resolve();
+  await assert.rejects(result,{name:'AbortError'});
+  assert.deepEqual(trace,['claim1','release1']);
+});
+
+test('compiled balance crosses an actual Node actor mailbox under a grant',async()=>{
+  const {spawnNodeActor}=await import('../src/actor-host.node.mjs');
+  const {compileAttoScalarV1}=await import('../src/atto-scalar-v1.mjs');
+  const {mkdtemp,readFile,writeFile,rm}=await import('node:fs/promises');
+  const {pathToFileURL}=await import('node:url');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const dir=await mkdtemp(join(tmpdir(),'actor-coord-'));
+  let actor;
+  try {
+    const source=await readFile(new URL('./fixtures/coordination/balance.atto',import.meta.url),'utf8');
+    const file=join(dir,'balance.mjs');
+    await writeFile(file,compileAttoScalarV1(source));
+    actor=spawnNodeActor({moduleUrl:pathToFileURL(file),mode:'call',exportName:'main'});
+    await actor.ready;
+    const {coordinator:c,trace}=setup({snapshot:()=>({revision:7n,value:65n})});
+    const transition=(...args)=>actor.request({args});
+    assert.equal(await c.runTransition(job(1),transition,10n),75n);
+    await assert.rejects(c.runTransition(job(2),transition,(1n<<63n)-1n),/OVERFLOW/);
+    assert.deepEqual(trace,['claim1','write1','release1','claim2','release2']);
+  } finally {
+    await actor?.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+});

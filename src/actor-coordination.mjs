@@ -55,7 +55,8 @@ export class ActorCoordination {
       signal.throwIfAborted();
       if (!i64(revision) || revision < 0n || !i64(value))
         throw new TypeError('invalid provider snapshot');
-      const next = transition(value,input);
+      const next = await transition(value,input);
+      signal.throwIfAborted();
       if (!i64(next)) throw new TypeError('expected signed i64 output');
       return publish(revision,next);
     }, options);
