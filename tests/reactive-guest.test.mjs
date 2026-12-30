@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { compile, CompileError, compileUntrusted, compileToIR } from '../src/compiler.mjs';
-import { signal, effect, computed, batch, reactive_scope } from '../src/reactive-state-v1.mjs';
+import { signal, effect, computed, batch, reactive_scope, create_reactive_runtime } from '../src/reactive-state-v1.mjs';
 
 const source = await readFile(new URL('fixtures/reactive-main.atto', import.meta.url), 'utf8');
 async function run(input, invoke = main => [main(), main()]) {
@@ -189,4 +189,42 @@ test('nested batches settle a diamond once and disposal removes pending work', a
     ['sync.dispose();', 'count.dispose();'], ['batch(||', 'batch(()'],
     ['five.get()', 'sync.get()'], ['sync.dispose();', 'sync.dispose(1);'],
   ]) assert.throws(() => compile(guest.replace(from, to)), CompileError);
+});
+
+test('computed predicate switches arms without evaluating dormant overflow', async () => {
+  const guest = await readFile(new URL('fixtures/reactive-branch.atto', import.meta.url), 'utf8');
+  for (const [extra, expected] of [
+    ['', 42n],
+    ['result.set(9); primary.set(9223372036854775806);', 9n],
+    ['fallback.set(15);', 45n],
+    ['primary.set(11); mode.set(0);', 22n],
+    ['result.set(9); primary.set(21); mode.set(0);', 9n],
+    ['primary.set(21); mode.set(0); primary.set(22);', 44n],
+    ['sync.dispose(); mode.set(0);', 42n],
+  ]) {
+    assert.deepEqual(await run(guest.replace('return result', extra + ' return result')), [expected, expected]);
+  }
+  await assert.rejects(run(guest.replace('return result', 'mode.set(0); return result')), /E_REACTIVE_OVERFLOW/);
+  for (const [from,to] of [
+    ['mode.set(1)', 'enabled.set(true)'], ['primary.get()', 'enabled.get()'],
+    ['if enabled.get()', 'if left.get()'], ['mode.read_only()', 'mode.write_only()'],
+    ['eq 0', 'eq true'],
+  ]) assert.throws(() => compile(guest.replace(from, to)), CompileError);
+});
+
+test('scoped observers and waits require a readable source from their own scheduler', async () => {
+  const a = create_reactive_runtime(), b = create_reactive_runtime();
+  const scope = a.reactive_scope(), local = a.signal(1), foreign = b.signal(1);
+  const log = [];
+  const forged = new Proxy({}, { get() { throw Error('unexpected property access'); } });
+  for (const source of [foreign, foreign.read_only(), local.write_only(), forged]) {
+    assert.throws(() => scope.subscribe(source, () => log.push('wrong')), {code: 'E_REACTIVE_OWNER'});
+    assert.throws(() => scope.wait_until(source, () => true), {code: 'E_REACTIVE_OWNER'});
+  }
+  scope.subscribe(local.read_only(), value => log.push(value));
+  const pending = scope.wait_until(local.read_only(), x => x === 2);
+  a.batch(() => { local.set(2); scope.dispose(); });
+  await assert.rejects(pending, {name: 'AbortError'});
+  foreign.set(2);
+  assert.deepEqual(log, [1]);
 });

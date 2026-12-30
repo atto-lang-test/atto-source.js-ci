@@ -140,10 +140,17 @@ export function emitReactiveInt(tokens, CompileError) {
       cell = at('Signal');
       i++;
       take('<');
-      boolean = cell && at('bool');
+      boolean = at('bool');
       take(boolean ? 'bool' : 'int','>','(');
       if (!cell) take('|','|','->');
-      const value = boolean ? booleanValue() : (!cell && at('{') ? conditional() : expression());
+      let value;
+      if (boolean && !cell) {
+        const left = expression();
+        take('eq');
+        value = '(' + left + ' === ' + expression() + ')';
+      } else {
+        value = boolean ? booleanValue() : (!cell && at('{') ? conditional() : expression());
+      }
       init = (cell ? 'signal(' : 'computed(() => ') + value + ')';
       read = true;
       write = cell;

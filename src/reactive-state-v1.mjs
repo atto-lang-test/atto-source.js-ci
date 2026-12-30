@@ -37,6 +37,9 @@ export function create_reactive_runtime() {
   let flushing = false;
   let effectSeq = 0;
   const pending = new Set();
+  // A scope can own subscriptions only in its scheduler. Weak registration
+  // keeps the check independent of user properties and source lifetimes.
+  const readableSources = new WeakSet();
 
   function track(node) {
     if (tracking && !tracking.sources.has(node)) tracking.sources.set(node, node.version);
@@ -182,7 +185,7 @@ export function create_reactive_runtime() {
       wait_until: (predicate, options) => waitUntil(get, predicate, options),
     });
     const write = Object.freeze({ set });
-    return Object.freeze({
+    const handle = Object.freeze({
       ...read, set, read_only: () => read, write_only: () => write,
       update(f) {
         let next;
@@ -197,6 +200,9 @@ export function create_reactive_runtime() {
         return previous;
       },
     });
+    readableSources.add(read);
+    readableSources.add(handle);
+    return handle;
   }
 
   // Registration and the first check share one synchronous turn. The initial
@@ -250,6 +256,11 @@ export function create_reactive_runtime() {
     function check() {
       if (controller.signal.aborted) throw new ReactiveError('E_REACTIVE_DISPOSED', 'scope already disposed');
     }
+    function localSource(source) {
+      if (!readableSources.has(source))
+        throw new ReactiveError('E_REACTIVE_OWNER', 'expected a local readable signal');
+      return source;
+    }
     function own(start) {
       check();
       const dispose = start();
@@ -264,10 +275,10 @@ export function create_reactive_runtime() {
     }
     return Object.freeze({
       effect: fn => own(() => effect(fn)),
-      subscribe: (source, fn) => own(() => source.subscribe(fn)),
+      subscribe: (source, fn) => own(() => localSource(source).subscribe(fn)),
       wait_until(source, predicate) {
         check();
-        return source.wait_until(predicate, { signal: controller.signal });
+        return localSource(source).wait_until(predicate, { signal: controller.signal });
       },
       dispose() {
         if (controller.signal.aborted) return;
