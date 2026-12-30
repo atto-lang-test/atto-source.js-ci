@@ -188,7 +188,19 @@ export function emitReactiveInt(tokens, CompileError) {
       take(text ? 'string' : boolean ? 'bool' : 'int','>','(');
       if (!cell) take('|','|','->');
       let value;
-      if (boolean && !cell) {
+      if (!cell && !boolean && tokens[i + 2]?.value === 'with_read') {
+        const input = lookup(name(), 'read');
+        if (!input.cell || input.boolean || input.text) fail('expected integer signal');
+        take('.', 'with_read', '(', '|');
+        const parameter = name();
+        take('|', '->', parameter);
+        if (!at('+') && !at('*')) fail('expected scoped sum or product');
+        const op = tokens[i++].value;
+        if (tokens[i]?.kind !== 'int') fail('expected integer literal');
+        const literal = expression(null, 3);
+        take(')');
+        value = 'checked(' + input.id + '.get()' + op + literal + ')';
+      } else if (boolean && !cell) {
         const input = bindings.get(tokens[i]?.value);
         const operand = input?.text ? stringValue : input?.boolean ? booleanValue : expression;
         if (tokens[i + 2]?.value === 'with_read') {
