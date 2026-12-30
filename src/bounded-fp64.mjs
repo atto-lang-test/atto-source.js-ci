@@ -28,13 +28,23 @@ export function compileBoundedFP64(source) {
     if(!Number.isFinite(n))fail('E_LAYOUT_TYPE');
     return (neg?'-':'')+String(n);
   }
-  eat('pub');need('fnc');need('main');need('(');need(')');
+  eat('pub');need('fnc');const probe=eat('probe');
+  if(!probe)need('main');
+  need('(');
+  let selector;
+  if(probe){
+    need('int');
+    if(peek()?.kind!=='id'||peek().value==='_')fail('E_RESERVED');
+    selector=tokens[pos++].value;
+  }
+  need(')');
   if(!eat(':'))need('->');
   for(const word of ['int','{','val','Array','<','float','>'])need(word);
   if(peek()?.kind!=='id')fail();
   const owner=tokens[pos++].value;
   if(['_','pub','fnc','return','val','if','then','fi','else','let','const','true','false','for','while','int','float','void','eq','neq'].includes(owner))fail('E_RESERVED');
   need('=');need('[');
+  if(owner===selector)fail('E_RESERVED');
   const cells=[];
   while(!eat(']')){
     if(cells.length===256)fail('E_SOURCE_LIMIT');
@@ -46,6 +56,10 @@ export function compileBoundedFP64(source) {
     need(owner);
     const getter=read&&eat('.');
     if(getter){need('get');need('(');}else need('[');
+    if(probe && eat(selector)){
+      need(getter?')':']');
+      return 'buf[checked(i)]';
+    }
     const i=integer();
     need(getter?')':']');
     if(i<0n||i>=BigInt(cells.length))fail('E_LAYOUT_BOUNDS');
@@ -69,7 +83,12 @@ export function compileBoundedFP64(source) {
     }
     return left;
   }
-  const out=['export function main(){','const buf=new Float64Array(['+cells.join(',')+']);'];
+  const out=[probe?'export function probe(i){':'export function main(){'];
+  if(probe){
+    out.push("if(typeof i!=='bigint'||BigInt.asIntN(64,i)!==i)throw new TypeError('E_LAYOUT_TYPE');");
+    out.push("function checked(n){if(n<0n||n>="+cells.length+"n)throw new RangeError('E_LAYOUT_BOUNDS');return Number(n);}");
+  }
+  out.push('const buf=new Float64Array(['+cells.join(',')+']);');
   let count=0;
   while(!eat('return')){
     if(++count>1024)fail('E_SOURCE_LIMIT');
