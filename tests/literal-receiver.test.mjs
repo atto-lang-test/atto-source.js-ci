@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {compileProgramV2,compileToProgramIRV2,compileProgramIRV2} from '../src/program-v2.mjs';
 
-const main='pub fnc main():int{let Cell x=new Cell();return x.answer();}';
+const main=' pub fnc main():int{let Cell x=new Cell();return x.answer();}';
 const cell=`define class Cell as
   let int data = 49;
   read():int{return self.data;}
