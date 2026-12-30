@@ -1,3 +1,4 @@
+import {projectedWrapperPlans,emitProjectedCall} from './projected-wrapper-v1.mjs';
 import {lowerClosedReceiver} from './closed-receiver.mjs';
 import {lowerForwarding} from './callback-forwarding.mjs';
 import {readScalarReceiver,lowerScalarReceivers} from './scalar-receiver.mjs';
@@ -5056,7 +5057,7 @@ function resolveProgram(parsed, indexLocals) {
     ...(resolvedClasses.length?{classes:resolvedClasses}:{})
   };
 }
-function emitProgram(program, options) {
+function emitProgram(program, options, wrapperPlans = null) {
   const regexTables=[];
   const kernels=selectCheckedI64KernelsV1(program,options?.wasmKernels);
   const hosted=program.functions.some(f=>hasStdout(f.body));
@@ -5256,7 +5257,12 @@ function emitProgram(program, options) {
         return '(()=>{'+declarations.join('')+'return _receiver['+
           JSON.stringify(method.name)+']('+formal.join(',')+');})()';
       }
-      case 'call':return '_f'+expr.target+'('+hostArgs(expr.args.map(x=>emitExpr(x,depth+1))).join(',')+')';
+      case 'call': {
+        const actuals=expr.args.map(x=>emitExpr(x,depth+1));
+        const plan=wrapperPlans?.get(expr.target);
+        if(plan)return emitProjectedCall(plan,actuals);
+        return '_f'+expr.target+'('+hostArgs(actuals).join(',')+')';
+      }
       case 'namedCall': {
         const declarations=expr.args.map((arg,i)=>
           'const _named'+i+'='+emitExpr(arg,depth+1)+';');
@@ -5854,6 +5860,12 @@ export function compileProgramIRV2(ir, options) {
 }
 export function compileProgramV2(source, options) {
   return emitProgram(compileToProgramIRV2(source,options),options);
+}
+// Source-only opt-in: validate ordinary IR before planning. No serialized
+// optimization metadata or untrusted plan admission.
+export function compileProjectedWrapperV1(source) {
+  const ir=compileToProgramIRV2(source);
+  return emitProgram(ir,undefined,projectedWrapperPlans(ir));
 }
 export function checkProgramV2(source) {
   compileProgramV2(source);
