@@ -1167,7 +1167,18 @@ class Parser {
     // One private final scalar, initialized once by an identity constructor.
     // Other constructors require a general definite-initialization analysis.
     let finalInt;
-    if(this.peek().value==='final'&&this.tokens[this.i+1]?.value==='int'&&
+    // A private, read-only literal field can use the existing single-slot
+    // representation. The source constructor remains nullary.
+    if(!pub&&this.peek().value==='let'&&this.tokens[this.i+1]?.value==='int'){
+      this.i+=2;
+      finalInt=this.classIdentifier();
+      this.expect('=');
+      const initial=this.integer(this.eat('-'));
+      this.expect(';');
+      if(this.peek().value==='end')fail('E_CLASS_FIELD_UNSUPPORTED: no receiver methods');
+      (this.literalReceivers??=new Map()).set(name,initial);
+    }
+    if(!finalInt&&this.peek().value==='final'&&this.tokens[this.i+1]?.value==='int'&&
        this.tokens[this.i+3]?.value===';'){
       this.i+=2;finalInt=this.classIdentifier();this.expect(';');
       this.expect('constructor');this.expect('(');this.expect('int');
@@ -1655,6 +1666,15 @@ class Parser {
         const typed=prefixTyped||suffixTyped;
         const localType=typed?'int':'inferredInt';
         statements.push({kind:'local',name,init,mutableReceiver:constMut&&!typed,immutablePairAlias:!typed&&!constMut,constPairAlias:!constMut,localType,writable:false,taskWritable:false,lexicalLet:false,bindingTransfer:false});
+      } else if(this.peek().value==='let'&&this.literalReceivers?.has(this.tokens[this.i+1]?.value)&&
+                this.tokens[this.i+2]?.kind==='id'&&this.tokens[this.i+3]?.value==='='){
+        if(depth!==0)fail('LOCAL_BRANCH_SCOPE_UNSUPPORTED',this.peek());
+        this.i++;
+        const type=this.classIdentifier(),name=this.name();
+        this.expect('=');
+        const init=this.expression();this.expect(';');
+        if(init.kind!=='newClass'||init.name!==type)fail('E_RECEIVER_TYPE: expected fresh '+type);
+        statements.push({kind:'local',name,init,mutableReceiver:false,localType:'receiver'});
       } else if(['val','let'].includes(this.peek().value)&&this.tokens[this.i+1]?.kind==='id'&&
                 this.tokens[this.i+2]?.value==='='&&(this.tokens[this.i+3]?.value==='new'||
                   (this.tokens[this.i+3]?.kind==='id'&&this.tokens[this.i+4]?.value==='::'&&
@@ -2945,6 +2965,10 @@ class Parser {
       if(virtualNew){this.expect('::');this.expect('new');}
       this.expect('(');
       let receiver={kind:'newClass',name:className,args:this.argumentsAfterOpen()};
+      if(this.literalReceivers?.has(className)){
+        if(receiver.args.length)fail('E_RECEIVER_ARITY: expected nullary construction');
+        receiver.args.push({name:null,expr:{kind:'int',value:this.literalReceivers.get(className)}});
+      }
       while(this.eat('.')){
         const name=this.callableName();
         if(this.scopedCallAhead()){
