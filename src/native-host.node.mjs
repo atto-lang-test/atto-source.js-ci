@@ -139,6 +139,63 @@ export function compileNativeNodeMain(source, config) {
   } else {
     throw new Error('E_NATIVE_MODE');
   }
+  if (signature === 'archive-session-v1') {
+    if (mode !== 'project' || !workDir || !shared || pkg !== 'archive_store' ||
+        symbol !== 'session_blocking') throw new Error('E_NATIVE_DENIED');
+    const supervisor = config.supervisor;
+    const grant = {package:pkg,symbol,signature,manifest,manager,store,helper,workDir,
+      mode,digest,signal:localSignal,budget,supervisor};
+    function current() {
+      return config.profile === 'regular' && (config.timeoutMs ?? 15000) === timeoutMs &&
+        (config.maxInFlight ?? 1) === maxInFlight &&
+        Object.keys(grant).every(k => config[k] === grant[k]);
+    }
+    return compileNativeMain(source,{
+      get profile() { return current() ? 'regular' : 'denied'; },
+      package:pkg,symbol,signature,
+      async openSession() {
+        if (!current()) throw new Error('E_NATIVE_DENIED');
+        if (active >= maxInFlight) throw new Error('E_NATIVE_BUSY');
+        withWorkDir(workDir,identity,()=>{});
+        active++;
+        let worker;
+        try {
+          const options = {...grant,timeoutMs,signature:'bytes->i64',
+            get profile() { return current() ? 'regular' : 'denied'; }};
+          worker = supervisor === undefined ? await openNativeWorker(options)
+            : (await openSupervisedNativeWorker(options,supervisor)).worker;
+          if (await worker.call(Uint8Array.of(1)) !== 1n) throw new Error('E_NATIVE_OPEN');
+        } catch (error) {
+          try { await worker?.close(); } catch { /* retain acquisition error */ }
+          active--;
+          throw error;
+        }
+        return {
+          append(input) {
+            const frame = Buffer.alloc(input.length+1);
+            frame[0] = 2;
+            frame.set(input,1);
+            return worker.call(frame);
+          },
+          verify(id,input) {
+            const frame = Buffer.alloc(input.length+9);
+            frame[0] = 3;
+            frame.writeBigInt64LE(id,1);
+            frame.set(input,9);
+            return worker.call(frame);
+          },
+          async close() {
+            try {
+              if (await worker.call(Uint8Array.of(4)) !== 1n) throw new Error('E_NATIVE_CLOSE');
+            } finally {
+              try { await worker.close(); }
+              finally { active--; }
+            }
+          }
+        };
+      }
+    });
+  }
   return compileNativeMain(source, {
     get profile() { return config.profile; },
     package: pkg, symbol, signature,

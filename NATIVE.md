@@ -121,3 +121,44 @@ for hosts that implement their own lifecycle policy.
 
 Run `node tests/native-worker-linux.mjs ABSOLUTE_ABI_ROOT ABSOLUTE_MANAGER`
 after building the persistent fixture and the updated Rust manager.
+
+### Compiler-checked archive handle preview
+
+The regular Node native profile accepts a scoped handle in a straight-line
+entry point. This experimental syntax is specific to the archive_store fixture.
+
+```atto
+import store from "native:archive_store";
+pub fnc main(Bytes payload): int {
+  const NativeHandle<store.Archive> db = store.open_blocking();
+  defer db.close();
+  const int row = db.append_blocking(payload);
+  return db.verify_blocking(row, payload);
+}
+```
+
+The shorter `const db = store.open_blocking();` infers the same owner.
+Use compileNativeNodeMain with project mode, regular profile, package
+archive_store, symbol session_blocking, signature archive-session-v1, a
+private workDir, and a createNativeBudget token. Supply the existing manager,
+manifest, helper, store and approved digest. An optional supervisor receives
+worker exit notices. No call is replayed. Compile and invoke from a trusted
+host. The ordinary and tenant compilers reject this profile.
+
+Each main invocation snapshots one Uint8Array up to 1 MiB before acquiring
+one worker and one connection. Append returns a positive row ID. Verify
+takes an earlier integer result and checks the original payload against that
+row, returning the exact length. At most 64 sequential operations are allowed.
+Only integer results can escape. A method borrows the receiver for one
+operation. Copy, assignment, transfer, suspension in guest code and actor
+sends are outside the accepted grammar.
+
+A successful acquisition registers cleanup on every exit. An explicit
+close ends the borrowable lifetime immediately. After it, only scalar
+copies and return can occur. The host releases the connection and drains
+the process before settling main. A second close or a close combined with
+defer is a compile error. Failure during both use and cleanup reports an
+AggregateError. Cleanup does not roll back committed writes.
+
+Run `node --test tests/native-handle.test.mjs` for lifetime checks and the
+Linux integration command above for real SQLite and supervisor coverage.
