@@ -1169,7 +1169,18 @@ class Parser {
     // One private final scalar, initialized once by an identity constructor.
     // Other constructors require a general definite-initialization analysis.
     let finalInt;
-    if(this.peek().value==='final'&&this.tokens[this.i+1]?.value==='int'&&
+    // A private, read-only literal field can use the existing single-slot
+    // representation. The source constructor remains nullary.
+    if(!pub&&this.peek().value==='let'&&this.tokens[this.i+1]?.value==='int'){
+      this.i+=2;
+      finalInt=this.classIdentifier();
+      this.expect('=');
+      const initial=this.integer(this.eat('-'));
+      this.expect(';');
+      if(this.peek().value==='end')fail('E_CLASS_FIELD_UNSUPPORTED: no receiver methods');
+      (this.literalReceivers??=new Map()).set(name,initial);
+    }
+    if(!finalInt&&this.peek().value==='final'&&this.tokens[this.i+1]?.value==='int'&&
        this.tokens[this.i+3]?.value===';'){
       this.i+=2;finalInt=this.classIdentifier();this.expect(';');
       this.expect('constructor');this.expect('(');this.expect('int');
@@ -1207,7 +1218,9 @@ class Parser {
         if(this.peek().value!==terminator)
           fail('void method body unsupported in convergence slice',this.peek());
       }else{
+        this.receiverParams=params;
         const statements=this.statementSequence([terminator]);
+        this.receiverParams=null;
         body=this.lowerStatements(statements,null);
         if(!body)fail('RETURN_EXPLICIT_REQUIRED: method requires a return on every path',this.peek());
         this.checkExpandedBudget(body);
@@ -1218,7 +1231,7 @@ class Parser {
       slots.add(slot);
       methods.push({name:methodName,pub:methodPub,params,paramTypes,returnType,body});
     }
-    return {name,pub,methods,implementsNames,...(finalInt?{finalInt}:{}),...(writtenPrivate?{writtenPrivate:true}:{})};
+    return {name,pub,methods,implementsNames,...(finalInt?{finalInt}:{}),...(writtenPrivate||this.literalReceivers?.has(name)?{writtenPrivate:true}:{})};
   }
   generatorStart() {
     let j=this.i;
@@ -1484,6 +1497,34 @@ class Parser {
     const statements=[];
     while(this.peek().kind!=='eof'&&!terminators.includes(this.peek().value)) {
       if(++this.statementNodes>MAX_TOKENS)fail('statement budget exceeded',this.peek());
+      if(this.receiverParams&&depth>0&&this.peek().value==='let'&&this.tokens[this.i+1]?.value==='int'){
+        this.i+=2;
+        const name=this.name();
+        if(this.receiverParams.includes(name)||statements.some(s=>s.name===name))
+          fail('duplicate receiver local');
+        this.expect('=');
+        const init={kind:'int',value:this.integer(this.eat('-'))};
+        this.expect(';');
+        statements.push({kind:'receiverLiteral',name,init});
+        continue;
+      }
+      if(this.receiverParams&&depth===0&&this.eat('for')){
+        this.expect('(');this.expect('let');this.expect('int');
+        const index=this.name();
+        if(this.receiverParams.includes(index))fail('duplicate loop binder');
+        this.expect('=');this.expect('0');this.expect(';');this.expect(index);this.expect('<');
+        const count=Number(this.integer());
+        if(!Number.isSafeInteger(count)||count<1||count>16)fail('receiver loop budget');
+        this.expect(';');this.expect(index);this.expect('=');this.expect(index);this.expect('+');
+        this.expect('1');this.expect(')');this.expect('{');
+        const explicit=this.eat('self');
+        if(explicit)this.expect('.');
+        const name=this.callableName();
+        if(!explicit&&(name===index||this.receiverParams.includes(name)))fail('shadowed method target: '+name);
+        this.expect('(');this.expect(')');this.expect(';');this.expect('}');
+        statements.push({kind:'receiverRepeat',count,call:{kind:'selfCall',name,args:[]}});
+        continue;
+      }
       // Recognize declaration heads without granting implicit initialization.
       const bindingTokens=this.tokens.slice(this.i,this.i+5);
       const qualifier=['let','val','const'].includes(bindingTokens[0]?.value);
@@ -1657,6 +1698,15 @@ class Parser {
         const typed=prefixTyped||suffixTyped;
         const localType=typed?'int':'inferredInt';
         statements.push({kind:'local',name,init,mutableReceiver:constMut&&!typed,immutablePairAlias:!typed&&!constMut,constPairAlias:!constMut,localType,writable:false,taskWritable:false,lexicalLet:false,bindingTransfer:false});
+      } else if(this.peek().value==='let'&&this.tokens[this.i+1]?.kind==='id'&&/^[A-Z]/.test(this.tokens[this.i+1].value)&&this.tokens[this.i+4]?.value==='new'&&
+                this.tokens[this.i+2]?.kind==='id'&&this.tokens[this.i+3]?.value==='='){
+        if(depth!==0)fail('LOCAL_BRANCH_SCOPE_UNSUPPORTED',this.peek());
+        this.i++;
+        const type=this.classIdentifier(),name=this.name();
+        this.expect('=');
+        const init=this.expression();this.expect(';');
+        if(init.kind!=='newClass'||init.name!==type)fail('E_RECEIVER_TYPE: expected fresh '+type);
+        statements.push({kind:'local',name,init,mutableReceiver:false,localType:'receiver'});
       } else if(['val','let'].includes(this.peek().value)&&this.tokens[this.i+1]?.kind==='id'&&
                 this.tokens[this.i+2]?.value==='='&&(this.tokens[this.i+3]?.value==='new'||
                   (this.tokens[this.i+3]?.kind==='id'&&this.tokens[this.i+4]?.value==='::'&&
@@ -2016,6 +2066,16 @@ class Parser {
         result={kind:'tryCatch',name:stmt.name,body:this.lowerStatements(stmt.body,null),handler:this.lowerStatements(stmt.handler,null)};
         if(stmt.cleanup!==null)result={kind:'rootStdoutDefer',message:stmt.cleanup,body:result};
       }
+      else if(stmt.kind==='receiverLiteral'){
+        // A final, inert literal declaration must not extend into the join.
+        if(i===stmts.length-1)continue;
+        if(!this.returnsOnAllPaths(stmts))fail('receiver local requires a closed branch');
+        result={kind:'local',name:stmt.name,init:stmt.init,localType:'receiverLiteral',body:result};
+      }
+      else if(stmt.kind==='receiverRepeat'){
+        if(result===null)fail('receiver loop requires a continuation');
+        result={...stmt,body:result};
+      }
       else if(stmt.kind==='ordinaryLoop'){
         if(result===null)fail('RETURN_EXPLICIT_REQUIRED: loop requires continuation');
         result={kind:'ordinaryLoop',condition:stmt.condition,steps:stmt.steps,body:result};
@@ -2084,6 +2144,7 @@ class Parser {
         case 'planArity':case 'functionRef':add(expr.target);break;
         case 'methodRef':add(expr.receiver);break;
         case 'invokePlan':case 'transform':add(expr.target);for(const arg of expr.args)add(arg.expr);break;
+        case 'receiverRepeat':add(expr.call);add(expr.body);break;
         case 'selfField':case 'partialHole':case 'int':case 'float':case 'bool':case 'string':case 'symbol':case 'variable':case 'guestEffect':case 'rethrow':case 'caughtTypeTest':case 'stageArg':break;
         case 'pipeString':for(const hole of expr.holes)add(hole);break;
         case 'stageSelf':add(expr.inner);break;
@@ -2327,6 +2388,12 @@ class Parser {
       fail('E_TYPE_ALIAS_SHADOWED: boolean requires nominal type resolution',this.booleanAliasToken);
     if(!functions.length&&!generators.length&&!modules.length&&!classes.length)fail('empty program');
     this.checkLiteralCallableBoundaries(functions);
+    // Resolve after declarations so a forward reference cannot inject a field value.
+    for(const receiver of this.freshConstructions??[]){
+      if(!this.literalReceivers?.has(receiver.name))continue;
+      if(receiver.args.length)fail('E_RECEIVER_ARITY: expected nullary construction');
+      receiver.args.push({name:null,expr:{kind:'int',value:this.literalReceivers.get(receiver.name)}});
+    }
     return {namespace,modules,functions,generators,classes,exportDeclarations};
   }
   // Literal-set proofs precede scalar erasure. The initial callable slice
@@ -2951,6 +3018,7 @@ class Parser {
       if(virtualNew){this.expect('::');this.expect('new');}
       this.expect('(');
       let receiver={kind:'newClass',name:className,args:this.argumentsAfterOpen()};
+      (this.freshConstructions??=[]).push(receiver);
       while(this.eat('.')){
         const name=this.callableName();
         if(this.scopedCallAhead()){
@@ -3973,6 +4041,7 @@ function resolveProgram(parsed, indexLocals) {
       case 'symbol':return 'symbol';
       case 'string':case 'stringCapture':case 'pipeString':return 'string';
       case 'boolCapture':return 'bool';
+      case 'receiverRepeat':return resolvedType(expr.body,owner);
       case 'selfField':return 'int';
       case 'param':return owner.paramTypes?.[expr.index]??'int';
       case 'newClass':return 'class:'+expr.classIndex;
@@ -4337,7 +4406,15 @@ function resolveProgram(parsed, indexLocals) {
         for(let i=inits.length-1;i>=0;i--)body={...inits[i],body};
         return body;
       }
+      case 'receiverRepeat':
+        if(owner.ownerKind!=='method')fail('receiver loop outside method');
+        return {kind:'receiverRepeat',count:expr.count,call:resolve(expr.call,owner,depth+1,bindings),
+          body:resolve(expr.body,owner,depth+1,bindings)};
       case 'local': {
+        if(expr.localType==='receiverLiteral'&&owner.ownerKind==='method'){
+          if(bindings.some(b=>b.name===expr.name))fail('duplicate receiver local');
+          return resolve(expr.body,owner,depth+1,[...bindings,{name:expr.name,type:'receiverLiteral',init:expr.init}]);
+        }
         const previous=bindings.findLast(b=>b.name===expr.name);
         const pairAlias=expr.init.kind==='variable'&&bindings.findLast(b=>b.name===expr.init.name);
         if(pairAlias?.type==='pairScalar'){
@@ -4539,6 +4616,7 @@ function resolveProgram(parsed, indexLocals) {
       }
       case 'variable': {
         const captured=bindings.findLast(b=>b.name===expr.name);
+        if(captured?.type==='receiverLiteral')return captured.init;
         if(captured?.type==='pairScalar')fail('E_PAIR_PUN_PROFILE: whole Pair use requires a materialized Pair ABI');
         if(captured?.type==='applyProduct')fail('E_STORED_APPLY_PROFILE: Product escape requires materialized ABI');
         if(captured?.type==='caughtError')fail('E_CATCH_BINDING: caught Error is only available for typed rethrow');
@@ -5132,6 +5210,8 @@ function emitProgram(program, options) {
       case 'seqVoidCall':
         return '(()=>{'+emitExpr(expr.call,depth+1)+';return '+
           emitExpr(expr.value,depth+1)+';})()';
+      case 'receiverRepeat':
+        return '(()=>{for(let _i=0;_i<'+expr.count+';_i++){'+emitExpr(expr.call,depth+1)+';}return '+emitExpr(expr.body,depth+1)+';})()';
       case 'selfField':return 'this.#value';
       case 'newClass':{
         if(!Object.hasOwn(expr,'initial'))return 'new _class'+expr.classIndex+'()';

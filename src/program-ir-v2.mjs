@@ -1045,6 +1045,14 @@ export function validateProgramIRV2(input, allowScalarWhile = false, allowStdout
     const desc=Object.getOwnPropertyDescriptor(expr,'kind');
     if(!desc||!Object.hasOwn(desc,'value'))fail('invalid method expression kind');
     switch(desc.value){
+      case 'receiverRepeat': {
+        record(expr,['kind','count','call','body'],'receiver loop');
+        if(depth!==0||!Number.isSafeInteger(expr.count)||expr.count<1||expr.count>16)
+          fail('receiver loop budget');
+        const call=methodNode(expr.call,method,depth+1,'int');
+        if(call.kind!=='selfCall'||call.args.length)fail('expected nullary self call');
+        return {kind:'receiverRepeat',count:expr.count,call,body:methodNode(expr.body,method,depth+1,expected)};
+      }
       case 'selfField':
         record(expr,['kind'],'final field read');
         if(expected!=='int'||!fieldReaders.has(method))fail('invalid final field read');
