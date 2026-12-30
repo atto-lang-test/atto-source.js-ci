@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {lowerNativeMain,compileNativeMain,compileUntrusted,compile} from '../src/compiler.mjs';
-import {compileNativeNodeMain,createNativeBudget} from '../src/native-host.node.mjs';
+import {compileNativeNodeMain,createNativeBudget,openNativeWorker} from '../src/native-host.node.mjs';
 
 const source = 'import m from "native:math"; pub fnc main(): int { return m.maximum(-2, 42); }';
 const grant = {profile:'regular',package:'math',symbol:'maximum',signature:'i64,i64->i64'};
@@ -237,4 +237,93 @@ test('binary stdin, exact EOF, early pipe closure and cancellation', {
   await assert.rejects(compile({timeoutMs:100}).main(full),/E_NATIVE_TIMEOUT/);
   script('cat > /dev/null; echo 1');
   assert.equal(await module.main(Uint8Array.of(0)),1n);
+});
+
+test('owned byte worker handles, errors, cancellation and protocol boundaries', {
+  skip:process.platform !== 'linux', timeout:30000
+}, async t => {
+  const workDir = mkdtempSync(join(tmpdir(),'native-worker-'));
+  const manager = join(workDir,'manager');
+  const budget = createNativeBudget(1);
+  t.after(async()=>{await budget.close();rmSync(workDir,{recursive:true,force:true});});
+  writeFileSync(manager,'#!'+process.execPath+'\n'+String.raw`
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    if (args.length!==11 || args[9]!=='serve-bytes' || args[10]!=='append_bytes_blocking' ||
+        args[8]!==process.cwd() || args[2]!=='regular') process.exit(2);
+    let count=0;
+    function read(n) {
+      const buf=Buffer.alloc(n);
+      let at=0;
+      while (at<n) {
+        const bytes = fs.readSync(0,buf,at,n-at,null);
+        if (!bytes) process.exit(at ? 3 : 0);
+        at+=bytes;
+      }
+      return buf;
+    }
+    while (true) {
+      const n = read(4).readUInt32LE();
+      if (n>16777216) process.exit(4);
+      const bytes = read(n);
+      count++;
+      switch(bytes[0]) {
+        case 1: fs.writeSync(1,'6 0\n'); break;
+        case 2: process.exit(8);
+        case 3: fs.writeSync(1,'0 1\n0 2\n'); break;
+        case 4: fs.writeSync(1,'0 9223372036854775808\n'); break;
+        case 5: for(;;) {}
+        case 6: fs.writeSync(1,'0 '); fs.writeSync(1,'-9223372036854775808\n'); break;
+        default: fs.writeSync(1,'0 '+(n+count+(bytes[0]??0))+'\n');
+      }
+    }
+  `,{mode:0o700});
+  const cfg = {...byteGrant,mode:'project',workDir,store:workDir,helper:manager,
+    manifest:join(workDir,'manifest'),digest:'a'.repeat(64),manager,budget};
+  const open = extra=>openNativeWorker({...cfg,...extra});
+  for (const delta of [{profile:'tenant'},{mode:'standalone'},{signature:grant.signature}])
+    await assert.rejects(open(delta),/E_NATIVE_DENIED/);
+  await assert.rejects(open({manager:join(workDir,'missing')}),/E_NATIVE_SPAWN/);
+  const h = await open();
+  await assert.rejects(open(),/E_NATIVE_BUSY/);
+  assert.throws(()=>structuredClone(h));
+  await assert.rejects(({...h}).call(Uint8Array.of(0)),/E_NATIVE_CLOSED/);
+  await assert.rejects(h.call(new Uint8Array(16777217)),/E_NATIVE_BYTES/);
+  await assert.rejects(h.call(new Uint8Array(new SharedArrayBuffer(1))),/E_NATIVE_BYTES/);
+  const view=Uint8Array.of(200,0,255);
+  const first=h.call(view);
+  view.fill(0);
+  await assert.rejects(h.call(view),/E_NATIVE_BUSY/);
+  assert.equal(await first,204n);
+  assert.equal(await h.call(new Uint8Array()),2n);
+  await assert.rejects(h.call(Uint8Array.of(1)),/E_NATIVE_CALL/);
+  assert.equal(await h.call(Uint8Array.of(6)),-9223372036854775808n);
+  const last = h.call(new Uint8Array(16777216));
+  const done = h.close();
+  await assert.rejects(h.call(view),/E_NATIVE_CLOSED/);
+  assert.equal(await last,16777221n);
+  await done;
+  await h.close();
+  assert.deepEqual(await h.closed,{ok:true,code:0,signal:null,error:null});
+  for (const [byte,error] of [[2,'E_NATIVE_EXIT'],[3,'E_NATIVE_PROTOCOL'],
+      [4,'E_NATIVE_PROTOCOL'],[5,'E_NATIVE_TIMEOUT']]) {
+    const worker = await open(byte===5?{timeoutMs:150}:{});
+    await assert.rejects(worker.call(Uint8Array.of(byte)),{message:error});
+    assert.equal((await worker.closed).error,error);
+    await assert.rejects(worker.call(view),/E_NATIVE_CLOSED/);
+    await assert.rejects(worker.close(),{message:error});
+  }
+  const changed={...cfg};
+  const revoked=await openNativeWorker(changed);
+  changed.profile='tenant';
+  await assert.rejects(revoked.call(view),/E_NATIVE_DENIED/);
+  assert.equal((await revoked.closed).error,'E_NATIVE_DENIED');
+  const controller=new AbortController();
+  const worker=await open({signal:controller.signal});
+  const stopped=assert.rejects(worker.call(Uint8Array.of(5)),/E_NATIVE_CANCELLED/);
+  controller.abort();
+  await stopped;
+  const idle=await open();
+  await budget.close();
+  assert.equal((await idle.closed).error,'E_NATIVE_CANCELLED');
 });

@@ -84,3 +84,40 @@ Call `await guest.main(new Uint8Array([0, 255, 128]))` to obtain the row
 ID as a bigint. Each call copies its non-shared Uint8Array before handing
 it to the helper on stdin. The host limit is 16 MiB, and the archive accepts
 up to 1 MiB per row. The scalar and byte grants are distinct.
+
+### Supervised persistent calls on Linux
+
+Use a trusted project configuration with a private workDir, signature
+`bytes->i64`, and a shared createNativeBudget. The example assumes a
+spawnNodeActor client named supervisor and the archive_store export
+session_blocking. Only the host owns the worker.
+
+```js
+const {worker, decision} = await openSupervisedNativeWorker(config, supervisor);
+try {
+  await worker.call(Uint8Array.of(1));
+  const row = await worker.call(Uint8Array.of(2, 0, 255, 128));
+  await worker.call(Uint8Array.of(4));
+} finally {
+  await worker.close();
+}
+```
+
+Opening confirms process creation. The first call exercises actual admission.
+The manager checks the project graph once per worker. Keep the graph stable
+and abort the signal or close the budget to revoke access. A worker holds
+one permit until process close. Overlapping calls are rejected. Clean close
+drains the pending call then sends EOF. Each call has a deadline. Idle workers
+remain live until closed. The handle cannot be sent through actor messages.
+
+The supervisor receives a request containing kind native_worker_exit, a
+generation string local to the host module, ok, code, signal and error.
+The decision promise resolves to replace only for an abnormal exit with
+that explicit actor response. Rejection or any other response means stop.
+The host owns supervisor timeouts, restart limits and fresh admission.
+No request is automatically replayed. A lost reply may follow a commit.
+The lower-level openNativeWorker returns the handle with a closed promise
+for hosts that implement their own lifecycle policy.
+
+Run `node tests/native-worker-linux.mjs ABSOLUTE_ABI_ROOT ABSOLUTE_MANAGER`
+after building the persistent fixture and the updated Rust manager.
