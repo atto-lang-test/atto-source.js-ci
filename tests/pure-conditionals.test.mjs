@@ -73,3 +73,13 @@ test('discarded Boolean evaluations run in order and preserve checked failures',
   assert.equal(main(-1n),8n);
   assert.throws(()=>main(9223372036854775807n),{code:'integer_overflow'});
 });
+test('else do marker stays on one line and leaves nested prefix chains intact',async()=>{
+  const compile=tail=>compileProgramV2('pub fnc main(int x):int{if x < 0 do return 1; else '+tail+' fi}');
+  for(const head of ['if x eq 0','unless x > 0','ifnot x > 0']){
+    const {main}=await load(compile('do '+head+' then return 2; elif x eq 1 then return 3; else return 4; fi'));
+    assert.deepEqual([-1n,0n,1n,2n].map(x=>main(x)),[1n,2n,3n,4n]);
+  }
+  assert.doesNotThrow(()=>compile('do\nif true do return 2; else return 3; fi'));
+  assert.throws(()=>compile('\ndo return 2;'));
+  assert.throws(()=>compile('do if true do return 2; else return 3; fi'));
+});

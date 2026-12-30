@@ -1467,6 +1467,10 @@ class Parser {
     }
     return fn;
   }
+  startsDoIf() {
+    const marker=this.peek(), head=this.tokens[this.i+1];
+    return marker.value==='do'&&head?.line===marker.line&&['if','ifnot','unless'].includes(head.value);
+  }
   statementSequence(terminators,depth=0) {
     if(depth>64)fail('conditional nesting budget exceeded',this.peek());
     const statements=[];
@@ -1794,20 +1798,22 @@ class Parser {
           if(depth>1)fail('E_SCALAR_SET_SCOPE: nested scalar assignment unsupported',this.peek());
           statements.push({kind:'scalarSet',name,init,branchOnly:true,legacyAssignment:true});
         }
-      } else if(['if','ifnot','unless'].includes(this.peek().value)) {
+      } else if(this.startsDoIf()||['if','ifnot','unless'].includes(this.peek().value)) {
+        const prefixed=this.eat('do');
         const head=this.tokens[this.i++].value;
         const predicate=this.expression();
         // Negate the predicate once using the existing typed Boolean IR.
         const condition=head==='if'?predicate:{kind:'not',inner:predicate};
-        if(this.eat('{')){
+        if(!prefixed&&this.eat('{')){
           const yes=this.statementSequence(['}'],depth+1);this.expect('}');
           let no=[];
           if(this.eat('else')){this.expect('{');no=this.statementSequence(['}'],depth+1);this.expect('}');}
           statements.push({kind:'branch',condition,yes,no});
         }else{
           // Keyword-delimited conditionals alone own their fi.
-          if(head!=='if')this.expect('do');
-          else if(!this.eat('do')&&!this.eat('then')){this.expect(';');this.expect('do');}
+          const delimiter=prefixed||(head==='if'&&this.peek().value==='then')?'then':'do';
+          if(!prefixed&&head==='if'&&delimiter==='do')this.eat(';');
+          this.expect(delimiter);
           const arms=[];
           let guard=condition;
           for(;;){
@@ -1816,11 +1822,13 @@ class Parser {
             if(!this.eat('elif'))break;
             if(arms.length>=127)fail('conditional arm limit',this.peek(),'E_VALUE_ARM');
             guard=this.expression();
-            this.expect('do');
+            this.expect(delimiter);
           }
           let tail=[];
           if(this.eat('else')){
-            this.eat('do');
+            // A same-line do if starts the nested statement, even after else.
+            if(delimiter==='do'&&this.tokens[this.i-1].line===this.peek().line&&!this.startsDoIf())
+              this.eat('do');
             tail=this.statementSequence(['fi'],depth+1);
           }
           this.expect('fi');
