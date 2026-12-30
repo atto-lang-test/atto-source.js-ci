@@ -902,3 +902,38 @@ function transpile_nominal_enum_actor_tokens(tokens) {
   return {backend:'js',trusted:true,guest_abi:'atto.js.browser.nominal-enum-local.v1',module_source:code,wire_type:wireType};
 }
 
+// Opt-in build-time actor profile. This never widens ordinary worker admission.
+// Bind the actor envelope and all borrows before generating either direction.
+export function compile_reversible_counter(source) {
+  const tokens=checked_tokens(source);
+  let cursor=0;
+  function take(pattern) {
+    const words=pattern.split(' ');
+    if (!words.every((word,i)=>tokens[cursor+i]===word)) return false;
+    cursor+=words.length;
+    return true;
+  }
+  function requirePattern(pattern) {
+    if (!take(pattern)) throw new TranspileError('E_REV_COUNTER_SYNTAX');
+  }
+  requirePattern('define serial actor Counter receives int as state { let int value = 1 ; }');
+  requirePattern('receive ( ActorMail < int > mail ) : void using state . read , state . write {');
+  requirePattern('self . handle_state ( critical - write | s | -> {');
+  const steps=[];
+  while(tokens[cursor]!=='}') {
+    if(steps.length===64) throw new TranspileError('E_REV_COUNTER_LIMIT');
+    const op=take('s . value = s . value . wrapping_add ( mail . value ) ;') ? 'a'
+      :take('s . value = s . value . wrapping_sub ( mail . value ) ;') ? 's'
+      :take('s . value ^^= mail . value ;') ? 'x' : null;
+    if(!op) throw new TranspileError('E_REV_COUNTER_EFFECT');
+    steps.push({op,dst:'value',src:'amount'});
+  }
+  if(!steps.length) throw new TranspileError('E_REV_COUNTER_EMPTY');
+  requirePattern('} ) ; } end');
+  if(cursor!==tokens.length) throw new TranspileError('E_TRAILING_SOURCE');
+  const slots=['value','amount'].map((name,id)=>({
+    name,id,type:'mod64',ownership:'owned',mutable:id===0,value:id===0?1n:0n
+  }));
+  const {rir,certificate,module}=lowerOwnedRegion(slots,steps);
+  return {rir,certificate,module};
+}
