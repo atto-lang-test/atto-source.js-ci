@@ -84,6 +84,7 @@ export class ActorCoordination {
       const grant = await this.#provider.acquire(ticket,signal);
       let active = true;
       let inflight;
+      const reads = new Set();
       try {
         signal.throwIfAborted();
         const publish = (revision, value) => {
@@ -100,14 +101,20 @@ export class ActorCoordination {
         const snapshot = () => {
           signal.throwIfAborted();
           if (!active || inflight) throw new Error('inactive or already writing');
-          return this.#provider.snapshot(grant);
+          const read = Promise.resolve(this.#provider.snapshot(grant));
+          reads.add(read);
+          const settled = () => reads.delete(read);
+          read.then(settled, settled);
+          return read;
         };
         const result = await entry.body(publish,signal,snapshot);
         signal.throwIfAborted();
         return result;
       } finally {
         active = false;
-        // Even a detached write must settle before releasing its grant.
+        // No new I/O may enter after closing the scope. Read errors belong
+        // to their callers, but pending reads still hold the grant.
+        if (reads.size) await Promise.allSettled(reads);
         try { await inflight; } finally { await this.#provider.release(grant); }
       }
     } catch (cause) {
