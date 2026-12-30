@@ -66,3 +66,10 @@ test('pipeline elif conditions are independent and never invert after the head',
     'pub fnc main(int x):int{return x |> unless > 0 then 7 elif x > 2 then 8 else 9 fi;}'));
   assert.deepEqual([-1n,1n,3n].map(x=>main(x)),[7n,9n,8n]);
 });
+test('discarded Boolean evaluations run in order and preserve checked failures',async()=>{
+  const {main}=await load(compileProgramV2(
+    'pub fnc main(int x):int{return if x > 0 then x+1 > 0; false, 4; else 8 fi;}'));
+  assert.equal(main(1n),4n);
+  assert.equal(main(-1n),8n);
+  assert.throws(()=>main(9223372036854775807n),{code:'integer_overflow'});
+});

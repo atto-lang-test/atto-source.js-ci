@@ -2700,7 +2700,7 @@ class Parser {
       if(!comma&&!semi)fail('expected arm separator or else',this.peek(),'E_VALUE_ARM');
       // A non-source name prevents a discarded value from capturing a user
       // binding. An ordinary IR local preserves checked faults and ordering.
-      prefix.push({kind:'local',name:'#discard/'+this.i,localType:'int',init:body});
+      prefix.push({kind:'local',name:'#discard/'+this.i,localType:'discardScalar',init:body});
     }
   }
   ternaryArm(min) {
@@ -4359,7 +4359,9 @@ function resolveProgram(parsed, indexLocals) {
         const slot=nextCaptureSlot++;
         const optionBoolInit=expr.localType==='option<bool>'&&expr.init.kind==='call'&&expr.init.qualifier==='Option'&&['some','none'].includes(expr.init.name);
         const init=optionBoolInit?{kind:'intrinsic',name:expr.init.name==='some'?'Option.boolSome':'Option.boolNone',args:expr.init.args.map(a=>{if(a.name!==null)fail('named Option constructor argument');return resolve(a.expr,owner,depth+1,bindings);})}:resolve(expr.init,owner,depth+1,bindings);
-        const type=['inferredTrap','directionalInferred','inferredInt'].includes(expr.localType)?resolvedType(init,owner):expr.localType==='constInt'?'int':expr.localType;
+        const type=['discardScalar','inferredTrap','directionalInferred','inferredInt'].includes(expr.localType)?resolvedType(init,owner):expr.localType==='constInt'?'int':expr.localType;
+        if(expr.localType==='discardScalar'&&!['int','bool'].includes(type))
+          fail('discarded arm expression must be int or bool',null,'E_VALUE_ARM');
         if(expr.ownedSnapshot&&resolvedType(init,owner)!==(expr.localType==='bool'?'bool':'int'))fail('E_OWNED_HANDLER: snapshot operand type mismatch');
         if(['trapResult','trapOptionResult','trapBoolResult'].includes(expr.localType)&&(init.kind!=='trap'||resolvedType(init,owner)!==expr.localType))fail('E_TRAP_TYPE: typed Result local requires matching checked trap initializer');
         if(expr.localType==='inferredTrap'&&!['trapResult','trapOptionResult'].includes(type))fail('inferred trap local requires Result');
