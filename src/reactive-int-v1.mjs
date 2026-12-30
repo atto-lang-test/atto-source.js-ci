@@ -191,9 +191,25 @@ export function emitReactiveInt(tokens, CompileError) {
       if (boolean && !cell) {
         const input = bindings.get(tokens[i]?.value);
         const operand = input?.text ? stringValue : input?.boolean ? booleanValue : expression;
-        const left = operand();
-        take('eq');
-        value = '(' + left + ' === ' + operand() + ')';
+        if (tokens[i + 2]?.value === 'with_read') {
+          const source = lookup(name(), 'read');
+          if (!source.cell) fail('expected raw signal');
+          take('.', 'with_read', '(', '|');
+          const parameter = name();
+          take('|', '->', parameter, 'eq');
+          if (source.text ? tokens[i]?.kind !== 'string' :
+              source.boolean ? !at('true') && !at('false') : tokens[i]?.kind !== 'int')
+            fail('expected typed literal');
+          const start = i;
+          const literal = operand();
+          if (i !== start + 1) fail('expected single literal');
+          take(')');
+          value = '(' + source.id + '.get() === ' + literal + ')';
+        } else {
+          const left = operand();
+          take('eq');
+          value = '(' + left + ' === ' + operand() + ')';
+        }
       } else {
         value = text ? stringValue() : boolean ? booleanValue() : (!cell && at('{') ? conditional() : expression());
       }
