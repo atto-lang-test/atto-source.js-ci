@@ -170,3 +170,187 @@ export function compileNativeNodeMain(source, config) {
     }
   });
 }
+
+// Worker frames are owned by the host, never by the caller. Intrinsic getters
+// ignore shadowed metadata. ArrayBuffer's brand check excludes shared memory.
+function byteFrame(input) {
+  try {
+    const proto = Object.getPrototypeOf(Uint8Array.prototype);
+    const get = key => Object.getOwnPropertyDescriptor(proto,key).get.call(input);
+    if (get(Symbol.toStringTag) !== 'Uint8Array') throw new Error();
+    Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,'byteLength').get.call(get('buffer'));
+    const size = get('byteLength');
+    if (size > 16777216) throw new Error();
+    const frame = Buffer.alloc(size+4);
+    frame.writeUInt32LE(size);
+    Uint8Array.prototype.set.call(frame,input,4);
+    return frame;
+  } catch {
+    throw new TypeError('E_NATIVE_BYTES');
+  }
+}
+
+// Trusted host use only. The manager has no ready handshake: spawn confirms
+// process creation. Manager admission failures arrive through closed or call.
+export async function openNativeWorker(config) {
+  if (config?.profile !== 'regular' || config.mode !== 'project' || config.signature !== 'bytes->i64')
+    throw new Error('E_NATIVE_DENIED');
+  const {package:pkg,symbol,digest,manifest,manager,helper,store,workDir,budget,
+         signal:localSignal,timeoutMs=15000} = config;
+  const id = s => typeof s === 'string' && /^[a-z_][a-z_0-9]{0,62}$/.test(s);
+  if (!id(pkg) || !id(symbol) || typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest))
+    throw new Error('E_NATIVE_DENIED');
+  if (![manifest,manager,helper,store,workDir].every(absolute)) throw new Error('E_NATIVE_PATH');
+  const shared = budgets.get(budget);
+  if ((budget !== undefined && !shared) || !Number.isInteger(timeoutMs) || timeoutMs < 1 ||
+      timeoutMs > 60000 || (localSignal !== undefined && !(localSignal instanceof AbortSignal)))
+    throw new Error('E_NATIVE_LIMIT');
+  const signal = shared && localSignal ? AbortSignal.any([shared.signal,localSignal])
+    : shared?.signal ?? localSignal;
+  if (signal?.aborted) throw new Error('E_NATIVE_CANCELLED');
+  if (shared && shared.active >= shared.limit) throw new Error('E_NATIVE_BUSY');
+  const args = [manifest,'--profile','regular','--allow-native',pkg,digest,'--host',
+                helper,store,'serve-bytes',symbol];
+  const {child,identity} = withWorkDir(workDir,undefined,(cwd,stat) => {
+    try {
+      return {child:spawn(manager,args,{env:{},cwd,stdio:['pipe','pipe','pipe']}),identity:stat};
+    } catch {
+      return {};
+    }
+  });
+  if (!child) throw new Error('E_NATIVE_SPAWN');
+  if (shared) shared.active++;
+  const ready = Promise.withResolvers();
+  const ended = Promise.withResolvers();
+  let pending, failure, timer, closing = false, exited = false, done = false, stderr = 0;
+  function fail(reason) {
+    if (failure || done) return;
+    failure = reason;
+    clearTimeout(timer);
+    for (const pipe of [child.stdin,child.stdout,child.stderr]) pipe.destroy();
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  }
+  function arm() {
+    clearTimeout(timer);
+    timer = setTimeout(()=>fail('E_NATIVE_TIMEOUT'),timeoutMs);
+  }
+  const subscription = signal && addAbortListener(signal,()=>fail('E_NATIVE_CANCELLED'));
+  for (const pipe of [child.stdin,child.stdout,child.stderr])
+    pipe.on('error',()=>fail('E_NATIVE_IO'));
+  child.once('spawn',()=>ready.resolve());
+  child.on('error',()=>fail('E_NATIVE_SPAWN'));
+  child.stderr.on('data',chunk=>{
+    stderr += chunk.length;
+    if (stderr > 4096) fail('E_NATIVE_OUTPUT_LIMIT');
+  });
+  function finishReply() {
+    if (failure || !pending?.written || !pending.complete) return;
+    const call = pending;
+    pending = undefined;
+    clearTimeout(timer);
+    timer = undefined;
+    if (call.reply === '6 0\n') call.reject(new Error('E_NATIVE_CALL'));
+    else call.resolve(BigInt(call.reply.slice(2)));
+    if (closing) endInput();
+  }
+  child.stdout.on('data',chunk=>{
+    if (failure) return;
+    if (!pending || pending.complete || pending.reply.length + chunk.length > 23)
+      return fail('E_NATIVE_PROTOCOL');
+    pending.reply += chunk.toString('latin1');
+    if (!pending.reply.includes('\n')) return;
+    if (pending.reply !== '6 0\n') {
+      if (!/^0 (?:0|-?[1-9][0-9]{0,18})\n$/.test(pending.reply)) return fail('E_NATIVE_PROTOCOL');
+      const value = BigInt(pending.reply.slice(2));
+      if (BigInt.asIntN(64,value) !== value) return fail('E_NATIVE_PROTOCOL');
+    }
+    pending.complete = true;
+    finishReply();
+  });
+  child.once('exit',()=>{
+    exited = true;
+    if (!done && !failure && !timer) arm();
+  });
+  child.once('close',(code,termSignal)=>{
+    done = true;
+    clearTimeout(timer);
+    subscription?.[Symbol.dispose]();
+    if (shared) {
+      shared.active--;
+      if (!shared.active && shared.signal.aborted) shared.resolve();
+    }
+    if (!failure && (pending || !closing || code !== 0 || !child.stdin.writableFinished))
+      failure = 'E_NATIVE_EXIT';
+    if (failure) {
+      ready.reject(new Error(failure));
+      pending?.reject(new Error(failure));
+    }
+    pending = undefined;
+    ended.resolve(Object.freeze({ok:!failure,code,signal:termSignal,error:failure ?? null}));
+  });
+  function endInput() {
+    arm();
+    try { child.stdin.end(); } catch { fail('E_NATIVE_IO'); }
+  }
+  await ready.promise;
+  const handle = Object.freeze({
+    closed:ended.promise,
+    async call(input) {
+      if (this !== handle || exited || done || closing || failure) throw new Error('E_NATIVE_CLOSED');
+      if (config.profile !== 'regular' || config.mode !== 'project' || config.signature !== 'bytes->i64' ||
+          config.package !== pkg || config.symbol !== symbol || config.digest !== digest ||
+          config.manifest !== manifest || config.manager !== manager || config.helper !== helper ||
+          config.store !== store || config.workDir !== workDir || config.signal !== localSignal ||
+          config.budget !== budget || (config.timeoutMs ?? 15000) !== timeoutMs) {
+        fail('E_NATIVE_DENIED');
+        throw new Error('E_NATIVE_DENIED');
+      }
+      if (pending) throw new Error('E_NATIVE_BUSY');
+      try { withWorkDir(workDir,identity,()=>{}); }
+      catch (err) { fail('E_NATIVE_WORKDIR'); throw err; }
+      const frame = byteFrame(input);
+      const call = {...Promise.withResolvers(),reply:'',written:false,complete:false};
+      pending = call;
+      arm();
+      try {
+        child.stdin.write(frame,error=>{
+          if (error) return fail('E_NATIVE_IO');
+          if (pending !== call) return;
+          call.written = true;
+          finishReply();
+        });
+      } catch { fail('E_NATIVE_IO'); }
+      return call.promise;
+    },
+    async close() {
+      if (this !== handle) throw new Error('E_NATIVE_CLOSED');
+      if (!exited && !done && !closing && !failure) {
+        closing = true;
+        if (!pending) endInput();
+      }
+      const result = await ended.promise;
+      if (!result.ok) throw new Error(result.error);
+    }
+  });
+  return handle;
+}
+
+// One generation per local owner. Never send handles, paths or request
+// bytes to the supervising actor. The host decides whether to replace a
+// dead worker after awaiting the actor's decision. No implicit replay.
+let generation = 0n;
+export async function openSupervisedNativeWorker(config, supervisor) {
+  if (config?.profile !== 'regular') throw new Error('E_NATIVE_DENIED');
+  if (typeof supervisor?.request !== 'function') throw new Error('E_NATIVE_SUPERVISOR');
+  const worker = await openNativeWorker(config);
+  const id = String(++generation);
+  const decision = worker.closed.then(async status => {
+    try {
+      const reply = await supervisor.request({kind:'native_worker_exit', generation:id, ...status});
+      return !status.ok && reply === 'replace' ? 'replace' : 'stop';
+    } catch {
+      return 'stop';
+    }
+  });
+  return Object.freeze({worker, generation:id, decision});
+}
