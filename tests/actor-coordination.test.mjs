@@ -149,3 +149,54 @@ test('compiled balance crosses an actual Node actor mailbox under a grant',async
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test('detached snapshot retains the grant and blocks the next owner until settlement', async () => {
+  for (const fail of [false, true]) {
+    let finish;
+    const {trace,coordinator} = setup({
+      snapshot() {
+        return new Promise((resolve,reject) => {
+          finish = () => fail ? reject(new Error('read failed')) : resolve(1n);
+        });
+      }
+    });
+    const first = coordinator.run(job(1), (_publish,_signal,snapshot) => {
+      snapshot().catch(() => {});
+      return 1;
+    });
+    const second = coordinator.run(job(2), () => 2);
+    await turn();
+    assert.deepEqual(trace,['claim1']);
+    assert.equal(coordinator.drained,false);
+    finish();
+    assert.equal(await first,1);
+    assert.equal(await second,2);
+    assert.deepEqual(trace,['claim1','release1','claim2','release2']);
+    coordinator.quiesce();
+    assert.equal(coordinator.drained,true);
+  }
+});
+
+test('quiesce waits for every outstanding snapshot even if the body throws', async () => {
+  const ends = [];
+  const {trace,coordinator} = setup({
+    snapshot() { return new Promise(resolve => ends.push(resolve)); }
+  });
+  const result = coordinator.run(job(1), (_publish,_signal,snapshot) => {
+    snapshot();
+    snapshot();
+    throw new Error('body failed');
+  });
+  const failure = assert.rejects(result,/body failed/);
+  await turn();
+  assert.equal(ends.length,2);
+  coordinator.quiesce();
+  ends[1]();
+  await turn();
+  assert.equal(coordinator.drained,false);
+  assert.deepEqual(trace,['claim1']);
+  ends[0]();
+  await failure;
+  assert.equal(coordinator.drained,true);
+  assert.deepEqual(trace,['claim1','release1']);
+});
