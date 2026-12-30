@@ -4869,13 +4869,18 @@ function resolveProgram(parsed, indexLocals) {
     switch(e.kind){
       case 'int':case 'float':case 'bool':case 'symbol':case 'string':case 'param':
       case 'capture':case 'boolCapture':case 'floatCapture':case 'stringCapture':
-      case 'optionCapture':case 'optionBoolCapture':case 'resultCapture':break;
-      case 'neg':case 'not':case 'floatNeg':case 'refinementCheck':case 'i32Check':
+      case 'optionCapture':case 'optionBoolCapture':case 'resultCapture':
+      case 'trapCapture':case 'trapOptionCapture':case 'trapBoolCapture':break;
+      // Observing a previously computed Result does not repeat its initializer.
+      case 'trapMethod':case 'trapBoolMethod':case 'trapOptionMethod':
+        valueRoots.push(e.receiver);break;
+      case 'trap':case 'neg':case 'not':case 'floatNeg':case 'refinementCheck':case 'i32Check':
         valueRoots.push(e.inner);break;
       case 'binary':case 'floatBin':case 'compare':case 'boolCompare':case 'numericCompare':
       case 'stringCompare':case 'symbolCompare':valueRoots.push(e.left,e.right);break;
       case 'if':valueRoots.push(e.condition,e.yes,e.no);break;
       case 'local':case 'boolLocal':case 'floatLocal':case 'stringLocal':
+      case 'trapLocal':case 'trapBoolLocal':case 'trapOptionLocal':
       case 'optionLocal':case 'optionBoolLocal':case 'resultLocal':
         valueRoots.push(e.init,e.body);break;
       case 'match':case 'adtMatch':
