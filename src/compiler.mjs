@@ -6,6 +6,7 @@ import {architectureDeclarationsFromTokens} from "./architecture-declarations-v1
 import {schemaBodyFromTokens,canonicalBodyIR} from "./schema-body-v1.mjs";
 import {schemaHeaderFromTokens} from "./schema-header-resolution-v1.mjs";
 import {identifierCharAt,isIdentifierStart,isIdentifierPart,isIdentifier} from './portable-unicode-identifier-v1.mjs';
+import {MAX_MODULE_COMPONENTS} from './module-names.mjs';
 import {missingBangKeywordSeparator} from './bang-keyword-separator.mjs';
 import {createScalarIR, validateScalarIR, UnresolvedScalarName} from './scalar-ir.mjs';
 import {rejectExecutionDomains} from './execution-domain-admission.mjs';
@@ -1259,7 +1260,14 @@ class Parser {
   }
   parse(){
     const module=this.peek().value==='define' && this.ts[this.pos+1]?.value==='module';
-    if(module){this.pos++;this.expect('module');this.id();this.match('as');}
+    let moduleClose='end';
+    if(module){
+      this.pos++;this.expect('module');
+      // One flat name, dotted or not. The closing word matches the opening one.
+      const at=this.peek(),name=[this.id()];while(this.match('.'))name.push(this.id());
+      if(name.length>MAX_MODULE_COMPONENTS)throw new CompileError('E_SOURCE_LIMIT: module name exceeds eight components',at,'E_SOURCE_LIMIT');
+      if(this.match('{'))moduleClose='}';else this.match('as');
+    }
     const functions=[],exports=[];
     // Preserve module-local type exemplars without changing export/root rules.
     this.aggregateTypes=new Map();this.aggregateLocals=new Map();this.scalarConsts=null;
@@ -1279,7 +1287,7 @@ class Parser {
     }
     const moduleTypes=this.aggregateTypes,moduleLocals=this.aggregateLocals;
     if(this.nominalRecords.size&&moduleTypes.size)throw new CompileError('E_RECORD_SUBTYPE_PROFILE: module aggregate aliases not admitted',this.peek());
-    while(this.peek().kind!=='eof'&&!(module&&this.peek().value==='end')){
+    while(this.peek().kind!=='eof'&&!(module&&this.peek().value===moduleClose)){
       if(this.peek().value==='export'){
         if(module)throw new CompileError('file export requires file-root scope',this.peek());
         if(exports.length>=1024)throw new CompileError('file export budget',this.peek());
@@ -1344,7 +1352,7 @@ class Parser {
       functions.push({name,params,body,pub,...(writtenPrivate?{writtenPrivate:true}:{})});
       for(const [marker,token] of markers)this.guarantees.push({marker,token,slot:functions.length-1});
     }
-    if(module)this.expect('end');
+    if(module)this.expect(moduleClose);
     if(this.peek().kind!=='eof')throw new CompileError('trailing tokens',this.peek());
     if(!functions.length)throw new CompileError('no functions');
     const resolved=new Map();
