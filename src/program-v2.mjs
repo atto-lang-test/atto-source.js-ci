@@ -11,6 +11,7 @@ import {selectCheckedI64KernelsV1} from './wasm-i64-kernel-v1.mjs';
 import {lowerContextualScalar} from './contextual-scalar-v1.mjs';
 import {selectTrapStatusProjection} from './trap-status-projection-v2.mjs';
 import {identifierCharAt,isIdentifierStart,isIdentifierPart,isIdentifier} from './portable-unicode-identifier-v1.mjs';
+import {joinModuleNames} from './module-names.mjs';
 import {validateNamedStageBody,emitNamedStage} from './closed-named-stage.mjs';
 import {lowerVerifiedQuantitySource} from './verified-quantity-source.mjs';
 import {MEASURE_SOURCE,requestsMeasurePrelude} from './measure-prelude.mjs';
@@ -621,7 +622,7 @@ class Parser {
   expect(s) {if(!this.eat(s)) fail('expected ' + s + ', found ' + this.peek().value,this.peek());}
   name() {
     const t = this.peek();
-    if (t.kind !== 'id' || !isIdentifier(t.value) || t.value==='ifnot'||t.value==='unless'||t.value==='suspends') fail('identifier expected',t);
+    if (t.kind !== 'id' || !(isIdentifier(t.value)||t.modulePath) || t.value==='ifnot'||t.value==='unless'||t.value==='suspends') fail('identifier expected',t);
     this.i++; return t.value;
   }
   generatorIdentifier() {
@@ -2324,9 +2325,11 @@ class Parser {
         if(isProtectedPreludeIdentity(name)||name==='Symbol'||name==='Integer')
           fail('E_PRELUDE_SPOOF: reserved portable intrinsic module name '+name);
         if(usedModules.has(name)||usedClasses.has(name))fail('duplicate module/class name '+name);
-        usedModules.add(name);this.eat('as');modules.push(name);
+        usedModules.add(name);modules.push(name);
+        // The closing word matches the opening one.
+        let close='}';if(!this.eat('{')){this.eat('as');close='end';}
         let count=0;
-        while(!this.eat('end')){
+        while(!this.eat(close)){
           if(this.peek().kind==='eof')fail('unterminated module '+name,this.peek());
           if(++count>512||functions.length+generators.length>=512)
             fail('declaration budget exceeded',this.peek());
@@ -5796,7 +5799,7 @@ function admitUnusedRefinementsBeforeCheckedUnwrap(tokens){
 }
 
 export function compileToProgramIRV2(source, options) {
-  const rawTokens=tokenize(source,false,false,options?.stdout===true,true,true,true);
+  const rawTokens=joinModuleNames(tokenize(source,false,false,options?.stdout===true,true,true,true),fail);
   const sourceTokens=lowerClosedReceiver(new Parser(rawTokens),fail);
   const transfers=new Set(sourceTokens.filter(t=>t.kind==='captureTake'));
   checkSession(sourceTokens,fail);
