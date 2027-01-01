@@ -906,8 +906,12 @@ class Parser {
     const root=t[i],dotted=t[i+1]?.value==='.'&&t[i+2]?.kind==='id';
     const callee=dotted?t[i+2]:root,first=t[i+(dotted?3:1)];
     if(root.kind==='id'&&(!GENERATOR_RESERVED.has(root.value)||(dotted&&root.value==='self'))&&
-       !['true','false','new','not','copy!','copy!!','trap','take','borrow','share'].includes(root.value)&&
+       !['true','false','new','not','trap','take','borrow','share'].includes(root.value)&&
+       // Operators such as `trap!`, `trap!?` and `copy!` are never callee names.
+       !/[!?]$/.test(root.value)&&
        (!dotted||!['apply','do'].includes(callee.value))&&first&&
+       // `sync task { … }` is an inline task, never a call to something named sync.
+       !(root.value==='sync'&&first.value==='task')&&
        (first.line>callee.line||first.col>callee.col+callee.value.length)&&
        (['int','float','localString','symbol','pipeString'].includes(first.kind)||
         ['true','false'].includes(first.value)||first.kind==='id'&&!GENERATOR_RESERVED.has(first.value)&&
