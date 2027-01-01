@@ -39,17 +39,20 @@ export function compileFreestandingCore(source, moduleName = 'core') {
   return compileProgramIRV2(ir);
 }
 
-// Additive closed-world parser for canonical file namespace Atto Core math.
+// Additive closed-world parser for Atto Core math, written either as
+// 'define module math' (the shared source) or in the file namespace atto.core.math.
 // Callers provide explicitly trusted source bytes. 'use namespace' is NOT a
 // package import grant, a filesystem path, or a dynamic JS runtime global.
 export function compileOwnedCoreMath(source) {
   const ir=compileToProgramIRV2(source,{freestandingCore:true});
-  if(ir.sourceNamespace!=='atto.core.math' || ir.modules.length!==0 ||
+  const inModule=ir.sourceNamespace===null && ir.modules.length===1 && ir.modules[0]==='math';
+  const inNamespace=ir.sourceNamespace==='atto.core.math' && ir.modules.length===0;
+  if((!inModule && !inNamespace) ||
      !ir.functions.length || !ir.functions.some(f=>f.pub) ||
-     ir.functions.some(f=>f.module!==null||f.kind!=='fnc') ||
+     ir.functions.some(f=>f.module!==(inModule?'math':null)||f.kind!=='fnc') ||
      (ir.classes?.length??0) || (ir.generators?.length??0) ||
      (ir.fileExports?.length??0))
-    throw new FreestandingCoreError('math requires only public top-level functions in use namespace atto.core.math');
+    throw new FreestandingCoreError('math requires only public top-level functions in define module math or use namespace atto.core.math');
   // Internal checked-IR export adapter: the caller-verified lexical namespace
   // is represented as the existing frozen 'math' ESM API for compatibility.
   // Both pre- and post-adaptation IR go through the production validator.
