@@ -10,8 +10,11 @@ export class FreestandingCoreError extends Error {
   }
 }
 
+// Modules that can be compiled alone, without an application around them.
+const STANDALONE_MODULES = ['core', 'cmp', 'perf_policy'];
+
 export function compileFreestandingCore(source, moduleName = 'core') {
-  if (moduleName !== 'core' && moduleName !== 'cmp')
+  if (!STANDALONE_MODULES.includes(moduleName))
     throw new FreestandingCoreError('unsupported freestanding core unit');
   const ir=compileToProgramIRV2(source,{freestandingCore:true});
   // Guard the same compiler-owned ADT/collection names as Java and Rust.
