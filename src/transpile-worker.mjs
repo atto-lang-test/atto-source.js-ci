@@ -853,8 +853,15 @@ export function compile_durable_counter_actor_v1(source) {
   expect('state');const field=id();expect(':');expect('int');expect('=');expect('0');expect(';');
   expect('receive');expect('(');expect('ActorMail');expect('<');expect('int');expect('>');
   const mail=id();expect(')');expect('->');expect('void');expect('{');
-  expect('self');expect('.');expect(field);expect('=');expect('self');expect('.');expect(field);
-  expect('+');expect(mail);expect('.');expect('value');expect(';');expect('}');expect('end');
+  // Every actor, durable ones included, reaches its state through handle_state.
+  if(tokens.some((t,j)=>t===field&&tokens[j-1]==='.'&&tokens[j-2]==='self'))
+    throw new TranspileError('E_SEALED');
+  // One guarded update: self.handle_state(critical-write |s| -> { s.f = s.f + mail.value; });
+  if(tokens[i]==='self'){expect('self');expect('.');}
+  for(const t of ['handle_state','(','critical','-','write','|'])expect(t);
+  const guard=id();
+  if([field,mail,'handle_state','critical','read','write','value'].includes(guard))fail();
+  for(const t of ['|','->','{',guard,'.',field,'=',guard,'.',field,'+',mail,'.','value',';','}',')',';','}','end'])expect(t);
   if(i!==tokens.length)fail();
   const encoder=new TextEncoder(), actorBytes=encoder.encode('Counter'), fieldBytes=encoder.encode(field);
   const fnv=bytes=>{
