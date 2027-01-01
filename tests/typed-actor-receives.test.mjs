@@ -11,8 +11,8 @@ const baseline = `
 define actor Counter as
   let int total = 0;
   receive(ActorMail<int> mail): void {
-    self.total = self.total + mail.value;
-    stdio.println(self.total);
+    self.handle_state(critical-write |s| -> { s.total = s.total + mail.value; });
+    stdio.println(self.handle_state(critical-read |s| -> s.total));
     return;
   }
 end
@@ -111,8 +111,8 @@ const boolActor = String.raw`
 define actor Flag receives bool sends never as
   let bool enabled = false;
   susp receive(ActorMail<bool> mail): void {
-    self.enabled = mail.value;
-    stdio.println(self.enabled);
+    self.handle_state(critical-write |s| -> { s.enabled = mail.value; });
+    stdio.println(self.handle_state(critical-read |s| -> s.enabled));
     return;
   }
 end
@@ -162,7 +162,7 @@ test('checked bool header is not silently widened to int or string payload', () 
   reject(boolActor.replace('ActorMail<bool>', 'ActorMail<int>'), 'E_ACTOR_RECEIVES');
   reject(boolActor.replace('let bool enabled = false', 'let bool enabled = 42'),
     'E_UNSUPPORTED_ACTOR_LITERAL');
-  reject(boolActor.replace('self.enabled = mail.value;', 'self.enabled = true;'),
+  reject(boolActor.replace('self.handle_state(critical-write |s| -> { s.enabled = mail.value; });', 'self.handle_state(critical-write |s| -> { s.enabled = true; });'),
     'E_UNSUPPORTED_ACTOR_SYNTAX');
   reject(boolActor.replace('sends never', 'sends void'), 'E_ACTOR_SEND_CONTRACT');
   reject(boolActor.replace('sends never', 'sends never sends int'), 'E_ACTOR_CONTRACT');
@@ -175,7 +175,7 @@ test('canonical cross-compiler bool/never .atto fixture generates and executes J
   assert.equal(createHash('sha1')
     .update('blob '+Buffer.byteLength(exactSource,'utf8')+String.fromCharCode(0))
     .update(exactSource,'utf8').digest('hex'),
-    'a103999dd9b047e24ae79fedd88398374bc10590',
+    '2634cf6fdb1d8bb74ded3eb9d6d0339a8d73300b',
     'exact canonical positive fixture bytes');
   const actor=await instantiate(exactSource);
   assert.deepEqual(await actor.on_message(),{value:'0',stdout:'',actors:1});
@@ -191,7 +191,7 @@ test('checked-i64 panic terminates only the failed generated actor, with one ter
   const gitBlob=createHash('sha1')
     .update('blob '+Buffer.byteLength(guestSource,'utf8')+String.fromCharCode(0))
     .update(guestSource,'utf8').digest('hex');
-  assert.equal(gitBlob,'8a981a3545e0307387af83b0fc306c012d52f831');
+  assert.equal(gitBlob,'5f8fa3610e2545c7940fb61f853aa0ae06ca38b1');
   const failed = await instantiate(guestSource);
   const sibling = await instantiate(guestSource);
   await failed.on_message();
