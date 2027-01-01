@@ -111,7 +111,8 @@ export function specializeLocalCalls(program,fail,remaining,reserved,transfers=n
       !e.virtualPath&&exports.has(e.name);
     const isSignature=e=>e.virtualPath&&e.name==='signature'&&!e.args.length;
     let start=first;
-    while(start?.kind==='local'){
+    while(start?.kind==='local'||start?.kind==='seqVoidCall'){
+      if(start.kind==='seqVoidCall'){start=start.value;continue;}
       const op=start.init;
       if(creates(op)||needsForwarding(op)||builtin(op)||isSignature(op)||['newClass','planArity','functionRef','methodRef','transform','invokePlan'].includes(op.kind)||
         (operation(op)&&roots.has(op.qualifier)&&!occupied.has(op.qualifier)&&
@@ -336,9 +337,23 @@ export function specializeLocalCalls(program,fail,remaining,reserved,transfers=n
       }
       return null;
     }
+    // A void call runs in source order and has no value to specialize. The
+    // ordinary resolver still proves that the target exists and returns void.
+    function voidCall(e){
+      const args=e.args.map(a=>({...a,expr:expand(a.expr)}));
+      if(e.qualifier!==null&&instances.has(e.qualifier))
+        return {kind:'methodCall',receiver:instance(variable(e.qualifier)),name:e.name,args};
+      if(e.qualifier!==null||used.has(e.name))reject('expected a supported direct invocation');
+      return {...e,args};
+    }
     const locals=[];
     let node=first;
-    while(node?.kind==='local'){
+    while(node?.kind==='local'||node?.kind==='seqVoidCall'){
+      if(node.kind==='seqVoidCall'){
+        locals.push({kind:'seqVoidCall',call:voidCall(node.call)});
+        node=node.value;
+        continue;
+      }
       const init=normalize(node.init);
       const alias=libraryRef(init)??adapter(init)??(init.kind==='libraryStage'?init.alias:null);
       binding(node);
@@ -467,7 +482,8 @@ export function specializeLocalCalls(program,fail,remaining,reserved,transfers=n
     }
     if(descriptor&&locals.length)reject('cannot discard scalar evaluation for metadata');
     let result=expand(node);
-    for(let i=locals.length-1;i>=0;i--)result={...locals[i],body:result};
+    for(let i=locals.length-1;i>=0;i--)
+      result=locals[i].kind==='seqVoidCall'?{...locals[i],value:result}:{...locals[i],body:result};
     owner.body=result;
   }
   if(remaining!==0)fail('E_PARTIAL_SLOT: unresolved $ outside a supported local specialization');
