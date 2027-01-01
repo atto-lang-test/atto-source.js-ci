@@ -237,7 +237,7 @@ export function transpile_actor_group(source, {capacity = 64} = {}) {
   if (tokens[0] !== 'define' || tokens[1] === 'enum')
     throw new TranspileError('E_ACTOR_GROUP_UNSUPPORTED');
   if (tokens.includes('<<') || tokens.includes('>>')) throw new TranspileError('E_IO_UNSUPPORTED');
-  const guest = tokens.includes('handle_state')
+  const guest = tokens.includes('handle_state') && !declares_let_state(tokens)
     ? compile_actor_state_counter(tokens, code => { throw new TranspileError(code); }, true, limit)
     : transpile_actor_tokens(tokens, true, limit);
   return {...guest, guest_abi:'atto.js.actor-memory-group.v1', capacity,
@@ -324,7 +324,7 @@ function compile_worker(source, extract, onWarning) {
   if(tokens.includes('impl') && ((tokens[0]==='declare' && tokens[1]==='class') ||
       (tokens[0]==='define' && tokens[1]==='struct')))tokens=lower_impl(tokens);
   if(tokens.includes('<<')||tokens.includes('>>'))throw new TranspileError('E_IO_UNSUPPORTED');
-  if(tokens[0]==='define'&&tokens.includes('handle_state'))
+  if(tokens[0]==='define'&&tokens.includes('handle_state')&&!declares_let_state(tokens))
     return compile_actor_state_counter(tokens,code=>{throw new TranspileError(code);},false,limit);
   if(tokens[0]==='define'&&tokens[1]==='enum')return transpile_nominal_enum_actor_tokens(tokens);
   if(tokens[0]==='define')return transpile_actor_tokens(tokens,false,limit);
@@ -613,6 +613,9 @@ function compile_worker(source, extract, onWarning) {
 // a single actor with one signed-i64 state field, additive ActorMail<int>
 // receive, println, and main spawning exactly one actor. No JS source eval,
 // arbitrary guest expressions, or implicit widening of the language grammar.
+// `define actor X as let int f = 0;` keeps its state in a field; the attached
+// `state { … }` profile is compiled by compile_actor_state_counter instead.
+function declares_let_state(tokens) { return tokens[tokens.indexOf('as')+1]==='let'; }
 function transpile_actor_tokens(tokens, linear = false, limit) {
   let i=0;
   const peek=()=>tokens[i];
@@ -634,7 +637,28 @@ function transpile_actor_tokens(tokens, linear = false, limit) {
     const magnitude=checked_decimal(token, negative?INT_MAX+1n:INT_MAX);
     return negative ? -magnitude : magnitude;
   };
-  expect('define');expect('actor');
+  // Every actor, serial ones included, reaches its state through handle_state.
+  const sealed=field=>{
+    if(tokens.some((t,j)=>t===field&&tokens[j-1]==='.'&&tokens[j-2]==='self'))
+      throw new TranspileError('E_SEALED');
+  };
+  const guard=(mode,...taken)=>{
+    if(peek()==='self'){expect('self');expect('.');}
+    for(const t of ['handle_state','(','critical','-',mode,'|'])expect(t);
+    const name=identifier();
+    if([...taken,'self','handle_state','critical','read','write','value'].includes(name))
+      throw new TranspileError('E_UNSUPPORTED_ACTOR_SYNTAX');
+    expect('|');expect('->');
+    return name;
+  };
+  const printState=(field,mail)=>{
+    expect('stdio');expect('.');expect('println');expect('(');
+    const state=guard('read',field,mail);
+    expect(state);expect('.');expect(field);expect(')');expect(')');expect(';');
+  };
+  expect('define');
+  if(peek()==='serial')i++; // one turn at a time is already this profile's rule
+  expect('actor');
   const actor=identifier();
   // Stage 1 typed ingress: the only executable actor subset has exactly one
   // ActorMail<int> handler and a checked signed-i64 worker wire. An explicit
@@ -685,10 +709,12 @@ function transpile_actor_tokens(tokens, linear = false, limit) {
     if(handlerPayload!=='bool')throw new TranspileError('E_ACTOR_RECEIVES');
     const mail=identifier();
     expect(')');expect(':');expect('void');expect('{');
-    expect('self');expect('.');expect(field);expect('=');
+    sealed(field);
+    const state=guard('write',field,mail);
+    expect('{');expect(state);expect('.');expect(field);expect('=');
     expect(mail);expect('.');expect('value');expect(';');
-    expect('stdio');expect('.');expect('println');expect('(');
-    expect('self');expect('.');expect(field);expect(')');expect(';');
+    expect('}');expect(')');expect(';');
+    printState(field,mail);
     if(peek()==='^')i++;else expect('return');expect(';');expect('}');expect('end');
     if(peek()==='pub')i++;
     if(peek()==='susp')i++;
@@ -746,10 +772,13 @@ function transpile_actor_tokens(tokens, linear = false, limit) {
   expect(')');expect(':');expect('void');expect('{');
   // Closed bounded counter variant: parse every token and bind each
   // field/mail occurrence. No arbitrary statement or expression lowering.
+  sealed(field);
+  const state=guard('write',field,mail);
+  expect('{');
   const bounded=peek()==='if';
   if(bounded){
     if(initial!==0n)throw new TranspileError('E_UNSUPPORTED_ACTOR_LITERAL');
-    const fieldRef=()=>{expect('self');expect('.');expect(field);};
+    const fieldRef=()=>{expect(state);expect('.');expect(field);};
     const mailRef=()=>{expect(mail);expect('.');expect('value');};
     expect('if');mailRef();expect('eq');expect('0');expect('then');
     expect('if');fieldRef();expect('<');expect('100');expect('then');
@@ -758,12 +787,12 @@ function transpile_actor_tokens(tokens, linear = false, limit) {
     expect('if');mailRef();expect('eq');expect('1');expect('then');
     fieldRef();expect('=');expect('0');expect(';');expect('fi');
   }else{
-    expect('self');expect('.');expect(field);expect('=');
-    expect('self');expect('.');expect(field);expect('+');
+    expect(state);expect('.');expect(field);expect('=');
+    expect(state);expect('.');expect(field);expect('+');
     expect(mail);expect('.');expect('value');expect(';');
   }
-  expect('stdio');expect('.');expect('println');expect('(');
-  expect('self');expect('.');expect(field);expect(')');expect(';');
+  expect('}');expect(')');expect(';');
+  printState(field,mail);
   if(peek()==='^')i++;else expect('return');expect(';');expect('}');expect('end');
   if(peek()==='pub')i++;
   if(peek()==='susp')i++; // still no general async/continuation lowering
