@@ -7,7 +7,7 @@ import {transpile_to_worker,TranspileError} from '../src/transpile-worker.mjs';
 const actor=initial=>[
   'define actor Counter as let int total='+initial+';',
   'receive(ActorMail<int> mail):void{',
-  'self.total=self.total+mail.value;stdio.println(self.total);^;',
+  'self.handle_state(critical-write |s| -> { s.total = s.total + mail.value; });stdio.println(self.handle_state(critical-read |s| -> s.total));^;',
   '} end pub fnc main():int{val counter=spawn Counter();^0;}'
 ].join(' ');
 
