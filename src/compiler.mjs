@@ -346,8 +346,9 @@ class Parser {
     return name;
   }
   // One int parameter: `int a` and `a: int` mean the same, and a list may mix them.
+  // `int: int` stays an error, because `int` is the type and not a name.
   intParameter(readName){
-    const nameFirst=this.peek().kind==='id'&&this.ts[this.pos+1]?.value===':';
+    const at=this.peek(),nameFirst=at.kind==='id'&&at.value!=='int'&&this.ts[this.pos+1]?.value===':';
     if(!nameFirst)this.expect('int');
     const name=readName.call(this);
     if(nameFirst){this.expect(':');this.expect('int');}

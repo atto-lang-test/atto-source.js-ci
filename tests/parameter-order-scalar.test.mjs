@@ -38,6 +38,6 @@ test('a name-first parameter list still rejects mistakes',()=>{
   for(const [params,message] of [
     ['a: int, a: int',/duplicate parameter a/],['int a, a: int',/duplicate parameter a/],
     ['a: bool',/expected int, found bool/],['a:',/expected int/],['a',/expected int, found a/],
-    ['int a: int',/expected \)/]
+    ['int a: int',/expected \)/],['int: int',/expected identifier/]
   ]) assert.throws(()=>compile(source(params)),message,params);
 });
