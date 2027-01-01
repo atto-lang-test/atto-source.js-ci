@@ -6,7 +6,7 @@ import {architectureDeclarationsFromTokens} from "./architecture-declarations-v1
 import {schemaBodyFromTokens,canonicalBodyIR} from "./schema-body-v1.mjs";
 import {schemaHeaderFromTokens} from "./schema-header-resolution-v1.mjs";
 import {identifierCharAt,isIdentifierStart,isIdentifierPart,isIdentifier} from './portable-unicode-identifier-v1.mjs';
-import {MAX_MODULE_COMPONENTS} from './module-names.mjs';
+import {MAX_MODULE_COMPONENTS,reservedModuleWord} from './module-names.mjs';
 import {missingBangKeywordSeparator} from './bang-keyword-separator.mjs';
 import {createScalarIR, validateScalarIR, UnresolvedScalarName} from './scalar-ir.mjs';
 import {rejectExecutionDomains} from './execution-domain-admission.mjs';
@@ -1274,6 +1274,8 @@ class Parser {
       // One flat name, dotted or not. The closing word matches the opening one.
       const at=this.peek(),name=[this.id()];while(this.match('.'))name.push(this.id());
       if(name.length>MAX_MODULE_COMPONENTS)throw new CompileError('E_SOURCE_LIMIT: module name exceeds eight components',at,'E_SOURCE_LIMIT');
+      const reserved=name.find(reservedModuleWord);
+      if(reserved)throw new CompileError(`E_RESERVED: '${reserved}' is a reserved word and cannot be used in a module name`,at,'E_RESERVED');
       if(this.match('{'))moduleClose='}';else this.match('as');
     }
     const functions=[],exports=[];
