@@ -49,6 +49,15 @@ test('malformed modules and private calls are rejected',()=>{
   rejected('define module a. { '+f+'}'+main,/error:/);
   rejected('define module a.b { fnc f(): int { return 1; } } pub fnc main(): int { return a.b.f(); }',/private/);
 });
+test('reserved words never name a module',async()=>{
+  const f='pub fnc f(): int { return 42; }',main=' pub fnc main(): int { return 42; }';
+  for(const name of ['class','foo.class','class.foo','a.unless.b','shared']){
+    rejected(`define module ${name} { ${f} }`+main,{code:'E_RESERVED'});
+    assert.throws(()=>compile(`define module ${name} as ${f} end`),{code:'E_RESERVED'},name);
+  }
+  // The shared library has a module with this name.
+  assert.equal(await run(`define module foo.sync { ${f} } pub fnc main(): int { return foo.sync.f(); }`),42n);
+});
 test('program IR accepts only well-formed module names',()=>{
   const ir=compileToProgramIRV2('define module a.b { pub fnc f(): int { return 1; } }');
   assert.deepEqual(ir.modules,['a.b']);

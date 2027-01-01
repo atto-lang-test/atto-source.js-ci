@@ -28,8 +28,8 @@ test('restricted actor main accepts caret return without altering actor semantic
     'define actor Counter as',
     'let int total = 0;',
     'receive(ActorMail<int> mail): void {',
-    'self.total = self.total + mail.value;',
-    'stdio.println(self.total); return;',
+    'self.handle_state(critical-write |s| -> { s.total = s.total + mail.value; });',
+    'stdio.println(self.handle_state(critical-read |s| -> s.total)); return;',
     '} end',
     'pub fnc main(): int { val counter = spawn Counter(); ^ 0; }'
   ].join(' ');

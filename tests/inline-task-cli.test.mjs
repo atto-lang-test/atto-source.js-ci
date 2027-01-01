@@ -81,3 +81,19 @@ test('mutable task writes cannot mutate immutable, outer or undeclared names',()
     'pub fnc main():int{return sync task{let int x=0;let int x=42;return x;};}',
   ])assert.throws(()=>compileAttoScalarV1(source),undefined,source);
 });
+
+test('inline tasks and trap! are never read as paren-free calls',async()=>{
+  const wrap=body=>'pub fnc main():int{'+body+'}';
+  for(const body of [
+    'return sync task<int>{return 42;};',
+    'return sync  task<int>{return 42;};',
+    'val int r=sync task<int>{return 42;};return r;',
+  ])assert.equal((await load(wrap(body))).main(),42n,body);
+  const trapped=compileToProgramIRV2(wrap(
+    'val Result<int,Error> r=trap! sync task<int>{return 1;};guard r.is_err(){return 1;}return 42;'));
+  assert.ok(trapped);
+  // An ordinary paren-free call still works, also when its argument is `task`.
+  const call=(name,arg)=>'fnc '+name+'(int x):int{return x+1;}'+wrap('val int '+arg+'=41;return '+name+' '+arg+';');
+  assert.equal((await load(call('add','n'))).main(),42n);
+  assert.equal((await load(call('add','task'))).main(),42n);
+});

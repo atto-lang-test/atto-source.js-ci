@@ -6,7 +6,7 @@ import {architectureDeclarationsFromTokens} from "./architecture-declarations-v1
 import {schemaBodyFromTokens,canonicalBodyIR} from "./schema-body-v1.mjs";
 import {schemaHeaderFromTokens} from "./schema-header-resolution-v1.mjs";
 import {identifierCharAt,isIdentifierStart,isIdentifierPart,isIdentifier} from './portable-unicode-identifier-v1.mjs';
-import {MAX_MODULE_COMPONENTS} from './module-names.mjs';
+import {MAX_MODULE_COMPONENTS,reservedModuleWord} from './module-names.mjs';
 import {missingBangKeywordSeparator} from './bang-keyword-separator.mjs';
 import {createScalarIR, validateScalarIR, UnresolvedScalarName} from './scalar-ir.mjs';
 import {rejectExecutionDomains} from './execution-domain-admission.mjs';
@@ -183,7 +183,7 @@ function lex(src, allowLambdaPairs = false) {
     }else if(src.startsWith('...',i)){add('sym','...',loc);advance();advance();advance();}
     else if(src.startsWith('->',i)||src.startsWith('<-',i)||src.startsWith('::',i)||src.startsWith(':=',i)||(allowLambdaPairs&&(src.startsWith('|>',i)||src.startsWith('=>',i)))){add('sym',src.slice(i,i+2),loc);advance();advance();}
     else if(src[i]==='%')throw new CompileError("'%' is reserved and is not AttoLang source syntax; use Integer.rem(a, b) or Integer.mod(a, b)",loc);
-    else if(src[i]==='^')throw new CompileError(src.startsWith('^^',i)?"'^^' is reserved and is not AttoLang source syntax; use Xor(a, b)":"'^' is reserved and is not AttoLang source syntax; use Integer.bitXor(a, b)",loc);
+    else if(src[i]==='^')throw new CompileError(src.startsWith('^^',i)?"'^^' is reserved and is not AttoLang source syntax; use Xor(a, b)":"'^' is reserved and is not AttoLang source syntax; use Integer.bit_xor(a, b)",loc);
     else if('(){}[]:,;+-*/=.!<>@•|'.includes(src[i])){add('sym',src[i],loc);advance();}
     else throw new CompileError('unsupported character',loc);
   }
@@ -345,6 +345,15 @@ class Parser {
       throw new CompileError('E_TYPE_NAME: reserved or oversized aggregate identifier',at);
     return name;
   }
+  // One int parameter: `int a` and `a: int` mean the same, and a list may mix them.
+  // `int: int` stays an error, because `int` is the type and not a name.
+  intParameter(readName){
+    const at=this.peek(),nameFirst=at.kind==='id'&&at.value!=='int'&&this.ts[this.pos+1]?.value===':';
+    if(!nameFirst)this.expect('int');
+    const name=readName.call(this);
+    if(nameFirst){this.expect(':');this.expect('int');}
+    return name;
+  }
   // Only compile-time scalar literals in local const bindings. No dynamic
   // evaluation, aggregate values or runtime reflection in this bootstrap path.
   readAggregateScalar(params, allowRuntime) {
@@ -412,7 +421,7 @@ class Parser {
       this.expect('(');const userParams=[];
       if(!this.match(')')){
         do{
-          this.expect('int');const parameter=this.aggregateIdentifier();
+          const parameter=this.intParameter(this.aggregateIdentifier);
           if(userParams.length>=16||userParams.includes(parameter)||parameter===name||this.nominalRecords.has(parameter))
             throw new CompileError('E_MAP_SUBTYPE_PARAMETER',at);
           userParams.push(parameter);
@@ -490,8 +499,7 @@ class Parser {
       const userParams=[];
       if(!this.match(')')){
         do{
-          this.expect('int');
-          const parameter=this.aggregateIdentifier();
+          const parameter=this.intParameter(this.aggregateIdentifier);
           if(userParams.length>=16||userParams.includes(parameter)||parameter===name||this.nominalRecords.has(parameter))
             throw new CompileError('E_RECORD_SUBTYPE_PARAMETER: duplicate, reserved or oversized parameter list',at);
           userParams.push(parameter);
@@ -1266,6 +1274,8 @@ class Parser {
       // One flat name, dotted or not. The closing word matches the opening one.
       const at=this.peek(),name=[this.id()];while(this.match('.'))name.push(this.id());
       if(name.length>MAX_MODULE_COMPONENTS)throw new CompileError('E_SOURCE_LIMIT: module name exceeds eight components',at,'E_SOURCE_LIMIT');
+      const reserved=name.find(reservedModuleWord);
+      if(reserved)throw new CompileError(`E_RESERVED: '${reserved}' is a reserved word and cannot be used in a module name`,at,'E_RESERVED');
       if(this.match('{'))moduleClose='}';else this.match('as');
     }
     const functions=[],exports=[];
@@ -1325,7 +1335,7 @@ class Parser {
       const name=this.id();if(moduleLocals.has(name)||this.nominalRecords.has(name))throw new CompileError('duplicate module binding '+name,at);
       this.expect('(');const params=[];
       if(!this.match(')')){
-        do{if(params.length>=128)throw new CompileError('parameter limit');this.expect('int');const v=this.id();if(params.includes(v)||this.nominalRecords.has(v))throw new CompileError('duplicate parameter '+v);params.push(v);}while(this.match(','));
+        do{if(params.length>=128)throw new CompileError('parameter limit');const v=this.intParameter(this.id);if(params.includes(v)||this.nominalRecords.has(v))throw new CompileError('duplicate parameter '+v);params.push(v);}while(this.match(','));
         this.expect(')');
       }
       // The bootstrap parser only supports int functions with a single
@@ -1467,8 +1477,8 @@ class Parser {
       // Named integer operations replace the reserved %, ^ and ^^ operators.
       this.pos+=2;
       const name=this.peek();
-      const ops={rem:'%',mod:'mod',bitXor:'^'};
-      if(name.kind!=='id'||!Object.hasOwn(ops,name.value))throw new CompileError('Integer.'+name.value+' is unsupported; use Integer.rem, Integer.mod or Integer.bitXor',name);
+      const ops={rem:'%',mod:'mod',bit_xor:'^'};
+      if(name.kind!=='id'||!Object.hasOwn(ops,name.value))throw new CompileError('Integer.'+name.value+' is unsupported; use Integer.rem, Integer.mod or Integer.bit_xor',name);
       this.pos++;this.expect('(');const left=this.expr();this.expect(',');const right=this.expr();this.expect(')');
       return {kind:'binary',op:ops[name.value],left,right};
     }
