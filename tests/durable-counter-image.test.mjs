@@ -5,7 +5,7 @@ const source = `define durable actor Counter as
  state count: int = 0;
  state limit: int = 1000;
  receive(ActorMail<int> mail) -> void {
-   self.count = self.count + mail.value;
+   self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
  }
 end`;
 const load = c => import('data:text/javascript;base64,'+Buffer.from(c.module_source).toString('base64'));
@@ -25,7 +25,7 @@ test('compiled state, preserved fields and old schema rejection',async()=>{
   assert.throws(()=>v2.apply_counter(next,1n));
 });
 test('closed source and effect checks',()=>{
-  for(const [from,to] of [['+','-'],['mail.value','self.limit'],['1000','foo()'],
+  for(const [from,to] of [['+','-'],['mail.value','self.limit'],['mail.value','s.limit'],['1000','foo()'],
     ['1000','1001'],['limit','count'],['end','end end'],['durable','persistent'],
     ['receive','/*comment*/ receive'],['int = 0','int = 1']])
     assert.throws(()=>compile(source.replace(from,to)));
