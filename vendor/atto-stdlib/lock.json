@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "21b29388ad4a61207fa9e659704500de504948d4",
-    "tree": "7fd8f98c0c2cf5b1161b0fc58325bf6fc63baf10"
+    "commit": "bfb40d8f4447bff8c635a0e767f08365ca557e4e",
+    "tree": "db6e5c03489d60a934d08ea52f8d0df56562a6f2"
   },
   "units": [
     {
@@ -140,8 +140,8 @@
     {
       "source": "stdlib/core/perf_policy.atto",
       "output": "core/perf_policy.atto",
-      "source_sha256": "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a",
-      "output_sha256": "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a"
+      "source_sha256": "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee",
+      "output_sha256": "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee"
     },
     {
       "source": "stdlib/core/policy/arena_limits.atto",
