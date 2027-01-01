@@ -345,6 +345,14 @@ class Parser {
       throw new CompileError('E_TYPE_NAME: reserved or oversized aggregate identifier',at);
     return name;
   }
+  // One int parameter: `int a` and `a: int` mean the same, and a list may mix them.
+  intParameter(readName){
+    const nameFirst=this.peek().kind==='id'&&this.ts[this.pos+1]?.value===':';
+    if(!nameFirst)this.expect('int');
+    const name=readName.call(this);
+    if(nameFirst){this.expect(':');this.expect('int');}
+    return name;
+  }
   // Only compile-time scalar literals in local const bindings. No dynamic
   // evaluation, aggregate values or runtime reflection in this bootstrap path.
   readAggregateScalar(params, allowRuntime) {
@@ -412,7 +420,7 @@ class Parser {
       this.expect('(');const userParams=[];
       if(!this.match(')')){
         do{
-          this.expect('int');const parameter=this.aggregateIdentifier();
+          const parameter=this.intParameter(this.aggregateIdentifier);
           if(userParams.length>=16||userParams.includes(parameter)||parameter===name||this.nominalRecords.has(parameter))
             throw new CompileError('E_MAP_SUBTYPE_PARAMETER',at);
           userParams.push(parameter);
@@ -490,8 +498,7 @@ class Parser {
       const userParams=[];
       if(!this.match(')')){
         do{
-          this.expect('int');
-          const parameter=this.aggregateIdentifier();
+          const parameter=this.intParameter(this.aggregateIdentifier);
           if(userParams.length>=16||userParams.includes(parameter)||parameter===name||this.nominalRecords.has(parameter))
             throw new CompileError('E_RECORD_SUBTYPE_PARAMETER: duplicate, reserved or oversized parameter list',at);
           userParams.push(parameter);
@@ -1325,7 +1332,7 @@ class Parser {
       const name=this.id();if(moduleLocals.has(name)||this.nominalRecords.has(name))throw new CompileError('duplicate module binding '+name,at);
       this.expect('(');const params=[];
       if(!this.match(')')){
-        do{if(params.length>=128)throw new CompileError('parameter limit');this.expect('int');const v=this.id();if(params.includes(v)||this.nominalRecords.has(v))throw new CompileError('duplicate parameter '+v);params.push(v);}while(this.match(','));
+        do{if(params.length>=128)throw new CompileError('parameter limit');const v=this.intParameter(this.id);if(params.includes(v)||this.nominalRecords.has(v))throw new CompileError('duplicate parameter '+v);params.push(v);}while(this.match(','));
         this.expect(')');
       }
       // The bootstrap parser only supports int functions with a single
