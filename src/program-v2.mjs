@@ -1737,9 +1737,15 @@ class Parser {
         const init=this.expression();this.expect(';');
         statements.push({kind:'scalarSet',name,init,branchOnly:depth!==0});
       } else if(this.peek().value==='set'&&this.tokens[this.i+1]?.kind==='id'&&this.tokens[this.i+2]?.value==='<-'){
-        if(depth!==0)fail('E_OWNERSHIP: binding arrow requires root scalar scope',this.peek());
+        if(depth>1)fail('E_SCALAR_SET_SCOPE: nested scalar assignment unsupported',this.peek());
         this.expect('set');const name=this.name();this.expect('<-');
         const init=this.expression();this.expect(';');
+        if(depth===1){
+          // An int is a plain value, so in a branch the arrow assigns like
+          // `set name = value`. Resolve checks that the target is a writable int let.
+          statements.push({kind:'scalarSet',name,init,branchOnly:true});
+          continue;
+        }
         if(!['int','variable'].includes(init.kind)||init.kind==='variable'&&init.name===name)
           fail('E_OWNERSHIP: scalar transfer requires a distinct int source or literal',this.peek());
         statements.push({kind:'local',name,init,localType:'int',lexicalLet:true,bindingTransfer:true,transferSet:true});
