@@ -907,8 +907,8 @@ class Parser {
     const callee=dotted?t[i+2]:root,first=t[i+(dotted?3:1)];
     if(root.kind==='id'&&(!GENERATOR_RESERVED.has(root.value)||(dotted&&root.value==='self'))&&
        !['true','false','new','not','trap','take','borrow','share'].includes(root.value)&&
-       // Operators such as `trap!` and `copy!` are never callee names.
-       !root.value.endsWith('!')&&
+       // Operators such as `trap!`, `trap!?` and `copy!` are never callee names.
+       !/[!?]$/.test(root.value)&&
        (!dotted||!['apply','do'].includes(callee.value))&&first&&
        // `sync task { … }` is an inline task, never a call to something named sync.
        !(root.value==='sync'&&first.value==='task')&&
