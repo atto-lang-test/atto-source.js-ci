@@ -3215,8 +3215,8 @@ class Parser {
     // Named integer operations retain their semantics; raw % remains reserved.
     // The binary ops below are internal IR names, never source syntax.
     if(qualifier==='Integer'){
-      const ops={rem:'%',mod:'mod',bitXor:'^'};
-      if(!Object.hasOwn(ops,symbol))fail('Integer.'+symbol+' is unsupported; use Integer.rem, Integer.mod or Integer.bitXor',token);
+      const ops={rem:'%',mod:'mod',bit_xor:'^'};
+      if(!Object.hasOwn(ops,symbol))fail('Integer.'+symbol+' is unsupported; use Integer.rem, Integer.mod or Integer.bit_xor',token);
       if(args.length!==2)fail('Integer.'+symbol+' requires two arguments',token);
       if(args.some(a=>a.name!==null))fail('Integer.'+symbol+' takes positional arguments',token);
       return {kind:'binary',op:ops[symbol],left:args[0].expr,right:args[1].expr};
