@@ -35,7 +35,7 @@ async function writeStdout(data) {
 
 const MAX_SOURCE_BYTES=262144;
 const BUNDLED_CMP=fileURLToPath(new URL('../stdlib/core/cmp.atto',import.meta.url));
-const BUNDLED_CMP_SHA256='b77cdfd25db31dd697a3961093c9767b8c64645b7089b1f2c99e63669970d379';
+const BUNDLED_CMP_SHA256='1b3e3fcc85d2abf34c0cf0402b617959e3367ef34bfa82baba76e2a9a70e11a5';
 async function readSource(path, {rejectBom = false} = {}) {
   // The pre-open check rejects symlinks on platforms lacking O_NOFOLLOW.
   // O_NOFOLLOW protects against final-component replacement on supporting hosts.
