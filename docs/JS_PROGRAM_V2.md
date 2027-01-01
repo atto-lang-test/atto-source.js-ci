@@ -46,6 +46,13 @@ Accepted declaration behavior includes:
 - brace bodies and arrow/`:: ... end` bodies;
 - the Java-compatible contextual callable keyword names already covered by the class-method prototype;
 - fieldless zero-argument construction via Java-reference spelling `new X()`.
+- out-of-line methods, `mtd (X self) name(...)`, before or after the class. The receiver may also be written `(self: X)`, `(X)` or `(X _)`.
+
+An out-of-line method produces the same IR as one written in the class body. It shares the class's name+arity slots, counts toward its interfaces, and is private unless it says `pub`. A `mut` receiver, a class with mutable private state and an unknown class are errors.
+
+Parameters may be written `int a` or `a: int`, and one list may mix the two.
+
+A `void` method call can stand alone as a statement when its receiver is a class value made earlier in the same function: `val x = new X(); x.log(1);`. It uses the same `seqVoidCall` node as a direct `void` call.
 
 A direct typed source method call is resolved statically against the receiver class and caller-visible name+arity:
 

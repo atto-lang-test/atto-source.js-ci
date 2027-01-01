@@ -1158,6 +1158,73 @@ class Parser {
     }
     return {name,kind,methods};
   }
+  // Signature and body of one method, for class bodies and out-of-line mtd.
+  methodDefinition(pub) {
+    const {methodName,params,paramTypes,returnType,arrow}=this.nominalMethodSignature();
+    const braced=this.eat('{');
+    if(!braced){
+      if(!arrow)fail('colon method bodies require braces',this.peek());
+      this.expect('::');
+    }
+    const terminator=braced?'}':'end';
+    let body=null;
+    if(returnType==='void'){
+      if((this.eat('return')||this.eat('^'))){
+        if(this.peek().value!==';')fail('RETURN_VOID_VALUE: void method cannot return a value',this.peek());
+        this.expect(';');
+      }
+      if(this.peek().value!==terminator)
+        fail('void method body unsupported in convergence slice',this.peek());
+    }else{
+      this.receiverParams=params;
+      const statements=this.statementSequence([terminator]);
+      this.receiverParams=null;
+      body=this.lowerStatements(statements,null);
+      if(!body)fail('RETURN_EXPLICIT_REQUIRED: method requires a return on every path',this.peek());
+      this.checkExpandedBudget(body);
+    }
+    this.expect(terminator);
+    return {name:methodName,pub,params,paramTypes,returnType,body};
+  }
+  outOfLineMethodStart() {
+    const at=['pub','private'].includes(this.peek().value)?1:0;
+    return this.tokens[this.i+at]?.value==='mtd'&&this.tokens[this.i+at+1]?.value==='(';
+  }
+  // `mtd (X self) name(...)`, also written `(self: X)`, `(X)` and `(X _)`.
+  // The class may come later in the file, so the caller attaches the method.
+  outOfLineMethod() {
+    const pub=this.eat('pub');if(!pub)this.eat('private');
+    this.expect('mtd');this.expect('(');
+    if(this.peek().value==='mut')
+      fail('mutable out-of-line receiver is not implemented',this.peek(),'E_UNSUPPORTED');
+    const typed=this.eat('self');if(typed)this.expect(':');
+    const at=this.peek(),owner=this.classIdentifier();
+    if(!typed&&!this.eat('self'))this.eat('_');
+    this.expect(')');
+    const head=this.peek();
+    if(['mtd','method','fnc'].includes(head.value)&&this.tokens[this.i+1]?.value!=='(')
+      fail('DUPLICATE_METHOD_INTRODUCER: use one instance marker',head);
+    let open=this.i;
+    while(open<this.tokens.length&&this.tokens[open].value!=='(')open++;
+    if(this.tokens[open+1]?.value==='self')
+      fail('the receiver is already declared before the method name',this.tokens[open+1]);
+    return {owner,at,method:this.methodDefinition(pub)};
+  }
+  attachOutOfLineMethods(classes,attached) {
+    const byName=new Map(classes.map(cls=>[cls.name,cls]));
+    for(const {owner,at,method} of attached){
+      const cls=byName.get(owner);
+      if(!cls)fail('unknown class '+owner+' for an out-of-line method',at,'E_UNBOUND');
+      if(cls.scalarReceiver)
+        fail('out-of-line method on a class with mutable private state is not implemented',at,'E_UNSUPPORTED');
+      if(method.name===cls.finalInt)fail('E_FINAL_FIELD: conflicting member name',at);
+      if(cls.methods.length>=256)fail('method count limit',at);
+      const slot=method.name+'/'+method.params.length;
+      if(cls.methods.some(m=>m.name+'/'+m.params.length===slot))
+        fail('duplicate method name/arity '+owner+'.'+slot,at);
+      cls.methods.push(method);
+    }
+  }
   classDeclaration(pub, writtenPrivate=false) {
     const name=this.classIdentifier();
     if(isProtectedPreludeIdentity(name))
@@ -1218,35 +1285,12 @@ class Parser {
       if(['let','val','final','const'].includes(fieldHead.value)&&
          this.tokens[this.i+1]?.value!=='(')
         fail('E_CLASS_FIELD_UNSUPPORTED: class field storage requires typed lowering',fieldHead);
-      const {methodName,params,paramTypes,returnType,arrow}=this.nominalMethodSignature();
-      if(methodName===finalInt)fail('E_FINAL_FIELD: conflicting member name');
-      const braced=this.eat('{');
-      if(!braced){
-        if(!arrow)fail('colon method bodies require braces',this.peek());
-        this.expect('::');
-      }
-      const terminator=braced?'}':'end';
-      let body=null;
-      if(returnType==='void'){
-        if((this.eat('return')||this.eat('^'))){
-          if(this.peek().value!==';')fail('RETURN_VOID_VALUE: void method cannot return a value',this.peek());
-          this.expect(';');
-        }
-        if(this.peek().value!==terminator)
-          fail('void method body unsupported in convergence slice',this.peek());
-      }else{
-        this.receiverParams=params;
-        const statements=this.statementSequence([terminator]);
-        this.receiverParams=null;
-        body=this.lowerStatements(statements,null);
-        if(!body)fail('RETURN_EXPLICIT_REQUIRED: method requires a return on every path',this.peek());
-        this.checkExpandedBudget(body);
-      }
-      this.expect(terminator);
-      const slot=methodName+'/'+params.length;
+      const method=this.methodDefinition(methodPub);
+      if(method.name===finalInt)fail('E_FINAL_FIELD: conflicting member name');
+      const slot=method.name+'/'+method.params.length;
       if(slots.has(slot))fail('duplicate method name/arity '+slot,this.peek());
       slots.add(slot);
-      methods.push({name:methodName,pub:methodPub,params,paramTypes,returnType,body});
+      methods.push(method);
     }
     return {name,pub,methods,implementsNames,...(finalInt?{finalInt}:{}),...(writtenPrivate||this.literalReceivers?.has(name)?{writtenPrivate:true}:{})};
   }
@@ -1923,8 +1967,11 @@ class Parser {
           statements.push({kind:'local',name,init:expr,localType:isConst?'constInt':localType});
           continue;
         }
-        // Only statically resolved pure-void direct calls are allowed.
-        if(expr.kind!=='call'||expr.qualifier!==null)
+        // Only statically resolved pure-void calls are allowed: a direct call,
+        // or a method of a class value made earlier in this function.
+        const onReceiver=expr.kind==='call'&&!expr.virtualPath&&statements.some(s=>
+          s.kind==='local'&&s.localType==='receiver'&&s.name===expr.qualifier);
+        if(expr.kind!=='call'||(expr.qualifier!==null&&!onReceiver))
           fail('VOID_STATEMENT_DIRECT_CALL_REQUIRED',this.peek());
         this.expect(';');
         statements.push({kind:'voidCall',expr});
@@ -2240,7 +2287,7 @@ class Parser {
       namespace = this.name();
       this.expect(';');
     }
-    const modules=[],functions=[],generators=[],classes=[],contracts=new Map(),usedModules=new Set(),usedClasses=new Set();
+    const modules=[],functions=[],generators=[],classes=[],attached=[],contracts=new Map(),usedModules=new Set(),usedClasses=new Set();
     const exportDeclarations=[];
     while(this.peek().value==='denote'){
       if(namespace!==null)fail('namespace denotations require verified type linking',this.peek(),'E_UNSUPPORTED');
@@ -2289,6 +2336,11 @@ class Parser {
         fail(next==='namespace'
           ? 'import namespace requires verified manifest package index and per-provider linker'
           : 'cross-file import requires verified source graph lowering',this.peek());
+      }
+      if(this.outOfLineMethodStart()){
+        if(attached.length>=4096)fail('out-of-line method budget exceeded',this.peek());
+        attached.push(this.outOfLineMethod());
+        continue;
       }
       let prefixVisibility=null;
       if(['pub','private'].includes(this.peek().value)&&this.tokens[this.i+1]?.value==='define'){
@@ -2351,6 +2403,7 @@ class Parser {
         }else functions.push(this.functions(null));
       }
     }
+    this.attachOutOfLineMethods(classes,attached);
     if((this.scalarDenotations.size||this.literalDenotations.size)&&(classes.length||modules.length||generators.length||exportDeclarations.length))
       fail('denotations with nominal, module, generator or explicit export declarations require linked type identities',this.peek(),'E_UNSUPPORTED');
     if((this.scalarDenotations.size||this.literalDenotations.size)&&(this.patternTypeAliases.size||this.patternConstants.size||this.patternEnums.size))
@@ -4559,12 +4612,14 @@ function resolveProgram(parsed, indexLocals) {
         return {kind:expr.kind,message:expr.message,body:resolve(expr.body,owner,depth+1,bindings)};
       }
       case 'seqVoidCall': {
-        if(expr.call.kind!=='call'||expr.call.qualifier!==null)
+        if(expr.call.kind!=='methodCall'&&(expr.call.kind!=='call'||expr.call.qualifier!==null))
           fail('VOID_STATEMENT_DIRECT_CALL_REQUIRED');
         const call=resolve(expr.call,owner,depth+1,bindings);
-        if(call.kind!=='call'&&call.kind!=='namedCall')
+        const isMethod=call.kind==='methodCall'||call.kind==='namedMethodCall';
+        if(!isMethod&&call.kind!=='call'&&call.kind!=='namedCall')
           fail('VOID_STATEMENT_DIRECT_CALL_REQUIRED');
-        if((functions[call.target].returnType??'int')!=='void')
+        const returned=isMethod?classes[call.classIndex].methods[call.methodIndex].returnType:functions[call.target].returnType;
+        if((returned??'int')!=='void')
           fail('VOID_STATEMENT_REQUIRES_VOID_RETURN');
         return {kind:'seqVoidCall',call,value:resolve(expr.value,owner,depth+1,bindings)};
       }

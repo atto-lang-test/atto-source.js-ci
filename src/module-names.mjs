@@ -10,6 +10,17 @@ export const MAX_MODULE_COMPONENTS=8;
 export const isModuleName=value=>typeof value==='string'&&value.length<=128&&
   value.split('.').length<=MAX_MODULE_COMPONENTS&&value.split('.').every(isIdentifier);
 
+// The keyword table of atto-spec chapter 16. None of them names a module.
+const KEYWORDS=new Set(`
+  abstract actor arr as async await block break catch cb class conforms const continue
+  contract cpu def default defer define do done elif else elseif end eq extends false fi
+  finally fnc for from generator gpu if ifnot impl implements import interface is isoactor
+  let loop match matches module mut namespace nb neq new nlex null obj of over panic private
+  pub quantum raise readch recover return routine rt select self shared spawn static struct
+  super suspends switch then throw trait trap true try type typeof types unless untrusted
+  val void while writech yield`.trim().split(/\s+/));
+export const reservedModuleWord=name=>KEYWORDS.has(name);
+
 const word=(tokens,at)=>tokens[at]?.kind==='id'?tokens[at].value:null;
 const symbol=(tokens,at,value)=>tokens[at]?.kind==='sym'&&tokens[at].value===value;
 const dot=(tokens,at)=>symbol(tokens,at,'.');
@@ -39,6 +50,9 @@ export function joinModuleNames(tokens,fail) {
     const count=components(tokens,at+1);
     if(count>MAX_MODULE_COMPONENTS)
       fail('module name exceeds eight components',tokens[at+1],'E_SOURCE_LIMIT');
+    for(let part=at+1;part<=at+2*count;part+=2)
+      if(reservedModuleWord(word(tokens,part)))
+        fail(`'${word(tokens,part)}' is a reserved word and cannot be used in a module name`,tokens[part],'E_RESERVED');
     heads.set(at+1,count);known.add(path(tokens,at+1,count));
   }
   if(![...known].some(name=>name.includes('.')))return tokens;
