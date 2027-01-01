@@ -24,6 +24,15 @@ test('a Map subtype method accepts both parameter orders',async()=>{
   }
 });
 
+test('a Record subtype method accepts both parameter orders',async()=>{
+  const source=params=>`define record Person extends Record as int age; pub grow(${params}):int{return self.age+x-y;} end `+
+    'pub fnc main():int{const Person p=(age=2);return p.grow(50,10);}';
+  for(const params of ['int x,int y','x: int,y: int','int x,y: int']){
+    assert.equal(compile(source(params)),compile(source('int x,int y')),params);
+    assert.equal(await execute(source(params)),42n,params);
+  }
+});
+
 test('a name-first parameter list still rejects mistakes',()=>{
   const source=params=>`fnc pick(${params}): int { return 1; } pub fnc main(): int { return 1; }`;
   for(const [params,message] of [
