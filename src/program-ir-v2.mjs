@@ -518,7 +518,8 @@ export function validateProgramIRV2(input, allowScalarWhile = false, allowStdout
           fail('invalid method target');
         const method=cls.methods[expr.methodIndex];
         if(!method.pub)fail('private method cannot be called externally');
-        if(method.returnType==='void')fail('void method cannot be used as expression');
+        // Only a void-call sequence expects 'void'.
+        if(method.returnType==='void'&&expected!=='void')fail('void method cannot be used as expression');
         if(method.returnType!==expected)fail('method return type mismatch');
         const receiver=node(expr.receiver,owner,depth+1,'class:'+expr.classIndex,active);
         const args=sequence(expr.args,32,'method call args');
@@ -860,7 +861,7 @@ export function validateProgramIRV2(input, allowScalarWhile = false, allowStdout
         record(expr,['kind','call','value'],'void-call sequence');
         const effectKind=expr.call&&typeof expr.call==='object'&&
           Object.getOwnPropertyDescriptor(expr.call,'kind')?.value;
-        if(effectKind!=='call'&&effectKind!=='namedCall')
+        if(!['call','namedCall','methodCall','namedMethodCall'].includes(effectKind))
           fail('void-call sequence requires a direct call');
         return {kind:'seqVoidCall',
           call:node(expr.call,owner,depth+1,'void',active),
